@@ -576,7 +576,7 @@ class MainActivity : Activity() {
                 diagStatus.text = "Self-test running…"
                 pool.execute {
                     try {
-                        val ret = ByteBuffer.wrap(r.callService("/BistNode/start_bist", Decode.int32(1))).order(ByteOrder.LITTLE_ENDIAN).int
+                        val ret = ByteBuffer.wrap(r.callService("/BistNode/start_bist", Decode.int32(1), 180_000)).order(ByteOrder.LITTLE_ENDIAN).int
                         val res = r.callService("/BistNode/get_bist_result", ByteArray(0))
                         val n = ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN).int
                         val text = String(res, 4, minOf(n, res.size - 4), Charsets.UTF_8)

@@ -296,12 +296,12 @@ class Ros(val ip: String) {
     }
 
     /** Calls a ROS service (persistent=0). Request/response are raw serialized bodies. */
-    fun callService(service: String, request: ByteArray): ByteArray {
+    fun callService(service: String, request: ByteArray, timeoutMs: Int = 8000): ByteArray {
         val uri = master("lookupService", service)[2] as String
         val port = URI(uri).port
         Socket().use { s ->
             s.connect(InetSocketAddress(ip, port), 4000)
-            s.soTimeout = 8000
+            s.soTimeout = timeoutMs
             val out = s.getOutputStream()
             out.write(Tcpros.header(mapOf("callerid" to CALLER, "service" to service, "md5sum" to "*", "persistent" to "0")))
             val inp = BufferedInputStream(s.getInputStream())
