@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "hu.viktornagy.scout"
-        minSdk = 24
+        minSdk = 26
         targetSdk = 34
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "0.1." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
@@ -22,4 +22,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    // SSH client for the Robot shell (maintained JSch fork)
+    implementation("com.github.mwiede:jsch:0.2.21")
 }

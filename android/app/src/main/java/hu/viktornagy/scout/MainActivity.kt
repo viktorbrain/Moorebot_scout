@@ -158,6 +158,16 @@ class MainActivity : Activity() {
     private lateinit var ssidEdit: EditText
     private lateinit var wifiPassEdit: EditText
     private var diagScroll: ScrollView? = null
+    private var diagPreview: ImageView? = null
+    private var diagOverlay: DetectionOverlay? = null
+    private var detText: TextView? = null
+    private var detRate: TextView? = null
+    private var showBoxes = true
+    @Volatile private var imuLive = false
+    private val imuRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private lateinit var shellOut: TextView
+    private lateinit var shellCmd: EditText
+    private lateinit var shellPass: EditText
     private var inspPanel: View? = null
 
     /** What AI behaviours drive through. Applies the wheel-fault compensation. */
@@ -178,6 +188,7 @@ class MainActivity : Activity() {
         sideTrim = prefs.getFloat("sideTrim", 0f).toDouble()
         assist = prefs.getBoolean("assist", false)
         gyroSign = prefs.getFloat("gyroSign", 0f)
+        showBoxes = prefs.getBoolean("showBoxes", true)
         requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
@@ -233,7 +244,18 @@ class MainActivity : Activity() {
         })
         // Example tablet-side module. Add TFLite / ML Kit modules here.
         vision.register(MotionModule())
-        vision.addListener { dets -> ui.post { if (::overlay.isInitialized) overlay.show(dets, frameW, frameH) } }
+        vision.addListener { dets ->
+            ui.post {
+                if (::overlay.isInitialized) overlay.show(if (showBoxes) dets else emptyList(), frameW, frameH)
+                diagOverlay?.show(if (showBoxes) dets else emptyList(), frameW, frameH)
+                val robot = dets.filter { it.source == "robot_ai" }
+                detText?.text = when {
+                    !vision.isEnabled("robot_ai") -> "Onboard detection is off"
+                    robot.isEmpty() -> "Nothing detected"
+                    else -> robot.joinToString("\n") { String.format(Locale.US, "%s  %.0f %%   box %.2f,%.2f – %.2f,%.2f", it.label, it.score * 100, it.box.left, it.box.top, it.box.right, it.box.bottom) }
+                }
+            }
+        }
         // Future AI behaviours: vision.addListener { dets -> ...; robotControl.drive(...) }
     }
 
@@ -679,6 +701,80 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ tools: wifi, schedules, self-test
     private fun buildTools(p: LinearLayout) {
+        // ---- onboard vision (runs on the robot's own processor)
+        p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(tv("ONBOARD VISION", 12f, MUTED, bold = true))
+        p.addView(tv("The robot's own detector (TensorFlow Lite on its CPU). Boxes are drawn on the live picture.", 12f, MUTED))
+        val sw1 = Switch(this).apply {
+            text = "Robot detection"; textSize = 15f; setTextColor(TX); isChecked = vision.isEnabled("robot_ai")
+            setOnCheckedChangeListener { _, on -> vision.setEnabled("robot_ai", on); paintVision() }
+        }
+        val sw2 = Switch(this).apply {
+            text = "Show boxes"; textSize = 15f; setTextColor(TX); isChecked = showBoxes
+            setOnCheckedChangeListener { _, on ->
+                showBoxes = on
+                prefs.edit().putBoolean("showBoxes", on).apply()
+                if (!on) { overlay.show(emptyList(), frameW, frameH); diagOverlay?.show(emptyList(), frameW, frameH) }
+            }
+        }
+        p.addView(sw1, lp(MATCH, dp(44)))
+        p.addView(sw2, lp(MATCH, dp(44)))
+        val pv = FrameLayout(this).apply { background = rounded(Color.parseColor("#07090B"), 12, LINE); clipToOutline = true }
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = "Robot camera with detections" }
+        val ov = DetectionOverlay(this)
+        pv.addView(img, FrameLayout.LayoutParams(MATCH, MATCH))
+        pv.addView(ov, FrameLayout.LayoutParams(MATCH, MATCH))
+        diagPreview = img
+        diagOverlay = ov
+        p.addView(pv, lp(MATCH, dp(200)))
+        detRate = tv("Robot detector: –", 12f, MUTED, mono = true)
+        detText = tv("Onboard detection is off", 13f, TX, mono = true)
+        p.addView(detRate)
+        p.addView(detText)
+
+        // ---- robot shell (SSH)
+        p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(tv("ROBOT SHELL (SSH)", 12f, MUTED, bold = true))
+        p.addView(tv("Runs a command on the robot and shows the answer. Use Copy to paste it into the chat. Commands can change the robot, so be careful with your own.", 12f, MUTED))
+        shellPass = EditText(this).apply {
+            setText(prefs.getString("sshPass", "plt"))
+            hint = "SSH password (root)"
+            setHintTextColor(MUTED); setTextColor(TX); textSize = 14f; isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            background = rounded(FIELD, 12, Color.parseColor("#2C313A")); setPadding(dp(12), 0, dp(12), 0)
+        }
+        p.addView(shellPass, lp(MATCH, dp(44)))
+        val presets = listOf(
+            "AI models" to "ls -la /var/roller_eye/tflite/",
+            "AI labels" to "cat /var/roller_eye/tflite/labelmap.txt; echo ---; cat /var/roller_eye/tflite/labelquantmap.txt",
+            "System" to "uname -a; grep -iE 'model name|hardware|processor|features' /proc/cpuinfo | head -12; free -m; df -h; uptime",
+            "Processes" to "ps | grep -iE 'node|ros' | grep -v grep",
+            "Config files" to "ls -la /var/roller_eye/ /var/roller_eye/config/",
+            "Motor log" to "dmesg | grep -iE 'motor|pwm|i2c' | tail -30"
+        )
+        val pr = row(6)
+        presets.forEach { (label, cmd) -> pr.addView(btn(label, BTN, TX, 12f) { shellCmd.setText(cmd); runShell(cmd) }, lp(WRAP, dp(40))) }
+        p.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(pr) }, lp(MATCH, WRAP))
+        shellCmd = EditText(this).apply {
+            hint = "Command, e.g. ls /var/roller_eye"
+            setHintTextColor(MUTED); setTextColor(TX); textSize = 14f; typeface = Typeface.MONOSPACE; isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = rounded(FIELD, 12, Color.parseColor("#2C313A")); setPadding(dp(12), 0, dp(12), 0)
+        }
+        val cr = row(8)
+        cr.addView(shellCmd, lp(0, dp(44), 1f))
+        cr.addView(btn("Run", ACCENT, RAIL) { runShell(shellCmd.text.toString()) }, lp(WRAP, dp(44)))
+        p.addView(cr, lp(MATCH, WRAP))
+        shellOut = tv("", 11f, Color.parseColor("#C9CED6"), mono = true).apply {
+            background = rounded(FIELD, 12); setPadding(dp(10), dp(10), dp(10), dp(10)); setTextIsSelectable(true)
+        }
+        p.addView(shellOut, lp(MATCH, WRAP))
+        p.addView(btn("Copy output", BTN, TX) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Scout shell", "$ ${shellCmd.text}\n${shellOut.text}"))
+            toast("Output copied")
+        }, lp(MATCH, dp(44)))
+
         p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
         p.addView(tv("HOME WI-FI", 12f, MUTED, bold = true))
         p.addView(tv("Moves the robot from its own hotspot onto your home network. Afterwards connect this device to home Wi-Fi and tap Scan network.", 12f, MUTED))
@@ -709,6 +805,19 @@ class MainActivity : Activity() {
         p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
         p.addView(tv("SELF-TEST", 12f, MUTED, bold = true))
         p.addView(btn("Run motor self-test", BTN, TX) { selfTest() }, lp(MATCH, dp(44)))
+    }
+
+    private fun runShell(cmd: String) {
+        val ip = prefs.getString("ip", "") ?: ""
+        if (ip.isEmpty()) { toast("Run test first"); return }
+        if (cmd.isBlank()) return
+        val pw = shellPass.text.toString()
+        prefs.edit().putString("sshPass", pw).apply()
+        shellOut.text = "running…"
+        pool.execute {
+            val out = try { RobotShell.run(ip, pw, cmd) } catch (e: Exception) { "SSH error: ${e.message}" }
+            ui.post { shellOut.text = out.ifBlank { "(no output)" } }
+        }
     }
 
     private fun listWifi() {
@@ -1044,7 +1153,7 @@ class MainActivity : Activity() {
         val turn = -x * sp * 4
         val userTurning = abs(x) > 0.15
         // learn the gyro direction the first time you turn on the spot
-        if (assist && gyroSign == 0f && abs(turn) > 0.3 && abs(forward) < 0.05) {
+        if (assist && gyroSign == 0f && abs(turn) > 0.2 && abs(forward) < 0.05) {
             calibAcc += Math.signum(turn) * gyroZ
             calibN++
             if (calibN >= 6) {
@@ -1113,6 +1222,19 @@ class MainActivity : Activity() {
             if (on) startImu()
         }
         p.addView(calib)
+        val live = tv("Gyro: waiting…", 13f, TX, mono = true)
+        p.addView(live)
+        imuLive = true
+        startImu()
+        val tick = object : Runnable {
+            override fun run() {
+                if (!imuLive) return
+                live.text = String.format(Locale.US, "Gyro z %+.2f rad/s · heading %+.0f° · direction %s",
+                    gyroZ, Math.toDegrees(yawRaw), if (gyroSign == 0f) "not learned" else if (gyroSign > 0) "+" else "−")
+                ui.postDelayed(this, 200)
+            }
+        }
+        ui.post(tick)
         p.addView(btn("Re-learn gyro direction", BTN, TX, 13f) {
             gyroSign = 0f
             prefs.edit().putFloat("gyroSign", 0f).apply()
@@ -1144,6 +1266,7 @@ class MainActivity : Activity() {
                 paintWheelBtn()
             }
             .setPositiveButton("Done", null)
+            .setOnDismissListener { imuLive = false }
             .show()
     }
 
@@ -1172,7 +1295,7 @@ class MainActivity : Activity() {
         pool.execute { objLoop(r, g) }
         pool.execute { activityLoop(r, g, "/patrol_status") }
         pool.execute { activityLoop(r, g, "/CoreNode/going_home_status") }
-        if (assist) pool.execute { imuLoop(r, g) }
+        if (imuWanted()) pool.execute { imuLoop(r, g) }
     }
 
     private fun startImu() {
@@ -1180,6 +1303,8 @@ class MainActivity : Activity() {
         val g = generation.get()
         pool.execute { imuLoop(r, g) }
     }
+
+    private fun imuWanted() = assist || imuLive
 
     private fun pingLoop(r: Ros, g: Int) {
         while (alive(g)) {
@@ -1217,7 +1342,10 @@ class MainActivity : Activity() {
                         lastJpeg = j
                         frameW = bmp.width
                         frameH = bmp.height
-                        ui.post { cameraImage.setImageBitmap(bmp) }
+                        ui.post {
+                            cameraImage.setImageBitmap(bmp)
+                            if (diagView.visibility == View.VISIBLE) diagPreview?.setImageBitmap(bmp)
+                        }
                         vision.submit(bmp, now)
                     }
                 }
@@ -1240,6 +1368,8 @@ class MainActivity : Activity() {
                 r.subscribe(t).use { s ->
                     s.setTimeout(2000)
                     val recent = LinkedHashMap<String, Pair<Long, Detection>>()
+                    var count = 0
+                    var since = System.currentTimeMillis()
                     while (alive(g) && vision.isEnabled("robot_ai")) {
                         val d = try { s.next() } catch (_: java.net.SocketTimeoutException) { null }
                         val now = System.currentTimeMillis()
@@ -1256,6 +1386,13 @@ class MainActivity : Activity() {
                             val top = bb.float; val left = bb.float; val bottom = bb.float; val right = bb.float
                             val det = Detection(name, score, RectF(left / w, top / h, right / w, bottom / h), "robot_ai")
                             recent[name] = now to det
+                            count++
+                        }
+                        if (now - since >= 2000) {
+                            val rate = count * 1000.0 / (now - since)
+                            ui.post { detRate?.text = String.format(Locale.US, "Robot detector: %.1f results/s", rate) }
+                            count = 0
+                            since = now
                         }
                         recent.entries.removeAll { now - it.value.first > 700 }
                         vision.publishExternal("robot_ai", recent.values.map { it.second })
@@ -1270,11 +1407,16 @@ class MainActivity : Activity() {
     /** Integrates gyro z (sensor_msgs/Imu angular_velocity.z) into yawRaw. */
     private fun imuLoop(r: Ros, g: Int) {
         val t = topic("/SensorNode/imu") ?: run { ui.post { toast("No gyro topic on this robot") }; return }
+        if (!imuRunning.compareAndSet(false, true)) return
+        try { imuLoopInner(r, g, t) } finally { imuRunning.set(false) }
+    }
+
+    private fun imuLoopInner(r: Ros, g: Int, t: TopicInfo) {
         var lastStamp = 0.0
-        while (alive(g) && assist) {
+        while (alive(g) && imuWanted()) {
             try {
                 r.subscribe(t).use { s ->
-                    while (alive(g) && assist) {
+                    while (alive(g) && imuWanted()) {
                         val d = s.next()
                         val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
                         bb.int // seq
