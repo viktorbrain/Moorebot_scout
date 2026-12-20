@@ -227,6 +227,7 @@ data class SystemInfo(
 /** An open TCPROS subscription to one topic on the robot. */
 class Subscription(private val socket: Socket, private val input: InputStream, val type: String) : Closeable {
     fun next(): ByteArray = Tcpros.readMessage(input)
+    fun setTimeout(ms: Int) { socket.soTimeout = ms }
     override fun close() {
         try { socket.close() } catch (_: IOException) {}
     }
@@ -294,6 +295,30 @@ class Ros(val ip: String) {
         return SystemInfo(uri, nodes.toList(), topics, services.sorted())
     }
 
+    /** Calls a ROS service (persistent=0). Request/response are raw serialized bodies. */
+    fun callService(service: String, request: ByteArray): ByteArray {
+        val uri = master("lookupService", service)[2] as String
+        val port = URI(uri).port
+        Socket().use { s ->
+            s.connect(InetSocketAddress(ip, port), 4000)
+            s.soTimeout = 8000
+            val out = s.getOutputStream()
+            out.write(Tcpros.header(mapOf("callerid" to CALLER, "service" to service, "md5sum" to "*", "persistent" to "0")))
+            val inp = BufferedInputStream(s.getInputStream())
+            val hdr = Tcpros.readHeader(inp)
+            hdr["error"]?.let { throw IOException("robot refused: $it") }
+            val bb = ByteBuffer.allocate(4 + request.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(request.size)
+            bb.put(request)
+            out.write(bb.array())
+            out.flush()
+            val ok = inp.read()
+            val body = Tcpros.readMessage(inp)
+            if (ok != 1) throw IOException("$service failed: " + String(body, Charsets.UTF_8))
+            return body
+        }
+    }
+
     /** Opens a subscription straight to the publishing node (all nodes run on the robot). */
     fun subscribe(topic: TopicInfo): Subscription {
         val node = topic.pubs.firstOrNull { it != CALLER } ?: throw IOException("nobody on the robot publishes ${topic.name}")
@@ -349,6 +374,36 @@ object Decode {
         }
     }
 
+    /** roller_eye/status: int32[] status */
+    fun statusArray(d: ByteArray): IntArray {
+        val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
+        val n = bb.int
+        if (n < 0 || n > (d.size - 4) / 4) return IntArray(0)
+        return IntArray(n) { bb.int }
+    }
+
+    fun rosString(v: String): ByteArray {
+        val b = v.toByteArray(Charsets.UTF_8)
+        return ByteBuffer.allocate(4 + b.size).order(ByteOrder.LITTLE_ENDIAN).putInt(b.size).put(b).array()
+    }
+
+    /** wifi_scan_list response: wifi_info[] {string ssid, float32 quality, int32 signal, int32 noisy, float32 freq, int32 channel} */
+    fun wifiList(d: ByteArray): List<Pair<String, Int>> {
+        val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
+        val n = bb.int
+        val out = ArrayList<Pair<String, Int>>()
+        repeat(n) {
+            val l = bb.int
+            val ssid = String(d, bb.position(), l, Charsets.UTF_8)
+            bb.position(bb.position() + l)
+            bb.float; val signal = bb.int; bb.int; bb.float; bb.int
+            if (ssid.isNotBlank()) out.add(ssid to signal)
+        }
+        return out.distinctBy { it.first }
+    }
+
+    fun int32(value: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array()
+
     fun findJpeg(d: ByteArray): ByteArray? {
         var a = -1
         for (i in 0 until d.size - 2) {
@@ -375,6 +430,7 @@ object Decode {
                     val n = bb.int
                     value = "\"" + String(d, 4, minOf(n, d.size - 4), Charsets.UTF_8) + "\""
                 }
+                "roller_eye/status" -> value = "status " + statusArray(d).joinToString(", ", "[", "]")
                 "geometry_msgs/Twist" -> if (d.size >= 48) {
                     val v = DoubleArray(6) { bb.getDouble(it * 8) }
                     value = String.format("lin %.2f · ang %.2f", v[0], v[5])

@@ -41,6 +41,7 @@ class TwistPublisher(private val log: (String) -> Unit) {
     private val conns = ArrayList<Pair<Socket, String>>()
     private var lin = 0.0
     private var ang = 0.0
+    private var side = 0.0
     private var until = 0L
     private var zeroUntil = 0L
 
@@ -138,10 +139,11 @@ class TwistPublisher(private val log: (String) -> Unit) {
         topic = twistTopic
     }
 
-    fun drive(linear: Double, angular: Double) {
+    fun drive(linear: Double, angular: Double, lateral: Double = 0.0) {
         synchronized(lock) {
             lin = linear
             ang = angular
+            side = lateral
             until = System.currentTimeMillis() + HOLD_MS
             zeroUntil = until + 1000
         }
@@ -167,7 +169,7 @@ class TwistPublisher(private val log: (String) -> Unit) {
                     val moving = now < until
                     bb.clear()
                     bb.putInt(48)
-                    bb.putDouble(if (moving) lin else 0.0); bb.putDouble(0.0); bb.putDouble(0.0)
+                    bb.putDouble(if (moving) lin else 0.0); bb.putDouble(if (moving) side else 0.0); bb.putDouble(0.0)
                     bb.putDouble(0.0); bb.putDouble(0.0); bb.putDouble(if (moving) ang else 0.0)
                     val pkt = bb.array()
                     val dead = ArrayList<Pair<Socket, String>>()

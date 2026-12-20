@@ -1,6 +1,7 @@
 package hu.viktornagy.scout
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -29,6 +30,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.text.SimpleDateFormat
@@ -71,6 +74,12 @@ class MainActivity : Activity() {
     @Volatile private var isResumedNow = false
     @Volatile private var lastJpeg: ByteArray? = null
     private var speedIdx = 1
+    private var yawTrim = 0.0   // rad/s added per 0.1 m/s of forward speed
+    private var sideTrim = 0.0  // m/s sideways added per 0.1 m/s of forward speed
+    private lateinit var yawTrimText: TextView
+    private lateinit var sideTrimText: TextView
+    private lateinit var ssidEdit: EditText
+    private lateinit var wifiPassEdit: EditText
     private var inspected: TopicInfo? = null
     private var portState = ports.map { "?" }.toMutableList()
 
@@ -90,6 +99,10 @@ class MainActivity : Activity() {
     private lateinit var telOut: TextView
     private lateinit var telSafety: TextView
     private lateinit var joystick: Joystick
+    private lateinit var nightBtn: Button
+    private lateinit var dockBtn: Button
+    private var nightOn = false
+    @Volatile private var dockSub: Subscription? = null
     private val speedButtons = ArrayList<Button>()
     private lateinit var ipEdit: EditText
     private lateinit var diagStatus: TextView
@@ -106,6 +119,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("scout", Context.MODE_PRIVATE)
+        yawTrim = prefs.getFloat("yawTrim", 0f).toDouble()
+        sideTrim = prefs.getFloat("sideTrim", 0f).toDouble()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
         window.navigationBarColor = BG
@@ -138,6 +153,7 @@ class MainActivity : Activity() {
         generation.incrementAndGet()
         if (::joystick.isInitialized) joystick.release()
         pub?.stop()
+        cancelDock()
     }
 
     override fun onDestroy() {
@@ -332,13 +348,16 @@ class MainActivity : Activity() {
         g1.addView(btn("Record", PANEL, MUTED) { toast("Recording comes with the video stage") }, lp(0, dp(60), 1f))
         right.addView(g1, lp(MATCH, WRAP))
         val g2 = row(10)
-        g2.addView(btn("Night", PANEL, MUTED) { toast("Night vision: topic not mapped yet. Send me a Diagnose report") }, lp(0, dp(60), 1f))
-        g2.addView(btn("Dock", PANEL, MUTED) { toast("Dock: service not mapped yet. Send me a Diagnose report") }, lp(0, dp(60), 1f))
+        nightBtn = btn("Night IR", PANEL, TX) { toggleNight() }
+        dockBtn = btn("Dock", PANEL, TX) { toggleDock() }
+        g2.addView(nightBtn, lp(0, dp(60), 1f))
+        g2.addView(dockBtn, lp(0, dp(60), 1f))
         right.addView(g2, lp(MATCH, WRAP))
         right.addView(View(this), lp(MATCH, 0, 1f))
         right.addView(btn("STOP", STOP, Color.WHITE, 22f) {
             joystick.release()
             pub?.stop()
+            cancelDock()
             toast("Stopped")
         }, lp(MATCH, dp(76)))
         rightScroll.addView(right, FrameLayout.LayoutParams(MATCH, WRAP))
@@ -444,10 +463,133 @@ class MainActivity : Activity() {
         b.addView(btn("Grab again", BTN, TX) { inspected?.let { grab(it) } }, lp(0, dp(44), 1f))
         b.addView(btn("Copy report", BTN, TX) { copyReport() }, lp(0, dp(44), 1f))
         insp.addView(b, lp(MATCH, WRAP))
+        buildTools(insp)
         body.addView(ScrollView(this).apply { addView(insp) }, lp(dp(360), MATCH))
 
         v.addView(body, lp(MATCH, 0, 1f))
         return v
+    }
+
+    // ------------------------------------------------------------------ tools: trim, wifi, self-test
+    private fun buildTools(p: LinearLayout) {
+        p.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(tv("DRIVE TRIM  (weak or dead wheel)", 12f, MUTED, bold = true))
+        p.addView(tv("Drive forward slowly. If it curves, change Turn; if it drifts sideways, change Side. Applied in proportion to speed.", 12f, MUTED))
+        fun trimRow(label: String, get: () -> Double, set: (Double) -> Unit): TextView {
+            val r = row(8)
+            r.addView(tv(label, 14f), lp(0, WRAP, 1f))
+            val value = tv("", 14f, TX, bold = true, mono = true).apply { gravity = Gravity.CENTER }
+            r.addView(btn("−", BTN, TX, 18f) { set(Math.round((get() - 0.05) * 100) / 100.0); paintTrim() }, lp(dp(48), dp(44)))
+            r.addView(value, lp(dp(64), WRAP))
+            r.addView(btn("+", BTN, TX, 18f) { set(Math.round((get() + 0.05) * 100) / 100.0); paintTrim() }, lp(dp(48), dp(44)))
+            p.addView(r, lp(MATCH, WRAP))
+            return value
+        }
+        yawTrimText = trimRow("Turn (left +)", { yawTrim }, { yawTrim = it })
+        sideTrimText = trimRow("Side (left +)", { sideTrim }, { sideTrim = it })
+        p.addView(btn("Reset trim", BTN, TX) { yawTrim = 0.0; sideTrim = 0.0; paintTrim() }, lp(MATCH, dp(44)))
+        paintTrim()
+
+        p.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(tv("HOME WI-FI", 12f, MUTED, bold = true))
+        p.addView(tv("Moves the robot from its own hotspot onto your home network. Afterwards connect the tablet to home Wi-Fi and tap Scan network.", 12f, MUTED))
+        fun field(hint: String, password: Boolean) = EditText(this).apply {
+            this.hint = hint
+            setHintTextColor(MUTED)
+            setTextColor(TX)
+            textSize = 15f
+            isSingleLine = true
+            inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_TEXT
+            background = rounded(FIELD, 12, Color.parseColor("#2C313A"))
+            setPadding(dp(12), 0, dp(12), 0)
+        }
+        ssidEdit = field("Network name (SSID)", false)
+        wifiPassEdit = field("Wi-Fi password", true)
+        val sr = row(8)
+        sr.addView(ssidEdit, lp(0, dp(44), 1f))
+        sr.addView(btn("List", BTN, TX) { listWifi() }, lp(WRAP, dp(44)))
+        p.addView(sr, lp(MATCH, WRAP))
+        p.addView(wifiPassEdit, lp(MATCH, dp(44)))
+        p.addView(btn("Join home Wi-Fi", ACCENT, RAIL) { joinWifi() }, lp(MATCH, dp(44)))
+
+        p.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(tv("SELF-TEST", 12f, MUTED, bold = true))
+        p.addView(btn("Run motor self-test", BTN, TX) { selfTest() }, lp(MATCH, dp(44)))
+    }
+
+    private fun paintTrim() {
+        prefs.edit().putFloat("yawTrim", yawTrim.toFloat()).putFloat("sideTrim", sideTrim.toFloat()).apply()
+        yawTrimText.text = String.format(Locale.US, "%+.2f", yawTrim)
+        sideTrimText.text = String.format(Locale.US, "%+.2f", sideTrim)
+    }
+
+    private fun listWifi() {
+        val r = ros ?: run { toast("Run test first"); return }
+        toast("Robot is scanning…")
+        pool.execute {
+            try {
+                val nets = Decode.wifiList(r.callService("/WiFiNode/wifi_scan_list", ByteArray(0)))
+                ui.post {
+                    if (nets.isEmpty()) { toast("Robot found no networks"); return@post }
+                    AlertDialog.Builder(this)
+                        .setTitle("Networks the robot sees")
+                        .setItems(nets.map { "${it.first}   (${it.second} dBm)" }.toTypedArray()) { _, i -> ssidEdit.setText(nets[i].first) }
+                        .show()
+                }
+            } catch (e: Exception) {
+                ui.post { toast("Scan failed: ${e.message}") }
+            }
+        }
+    }
+
+    private fun joinWifi() {
+        val r = ros ?: run { toast("Run test first"); return }
+        val ssid = ssidEdit.text.toString().trim()
+        val key = wifiPassEdit.text.toString()
+        if (ssid.isEmpty()) { toast("Enter the network name"); return }
+        AlertDialog.Builder(this)
+            .setTitle("Move the robot to \"$ssid\"?")
+            .setMessage("The robot leaves its hotspot and joins your home Wi-Fi. If the name or password is wrong, press the Wi-Fi button on the robot to get its hotspot back.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Join") { _, _ ->
+                pool.execute {
+                    try {
+                        // switch_wifi_ssidkey: int8 mode (1 = station), string ssid, string key
+                        val body = byteArrayOf(1) + Decode.rosString(ssid) + Decode.rosString(key)
+                        r.callService("/WiFiNode/switch_wifi_ssidkey", body)
+                        ui.post { diagStatus.text = "Robot is joining $ssid. Connect the tablet to $ssid, wait ~1 min, then tap Scan network." }
+                    } catch (e: Exception) {
+                        // the hotspot often drops before the reply arrives
+                        ui.post { diagStatus.text = "Sent to the robot (${e.message}). Connect the tablet to $ssid, wait ~1 min, then tap Scan network." }
+                    }
+                }
+            }.show()
+    }
+
+    private fun selfTest() {
+        val r = ros ?: run { toast("Run test first"); return }
+        AlertDialog.Builder(this)
+            .setTitle("Run the robot's self-test?")
+            .setMessage("Put the robot on its charging station first. It drives off the station and beeps while it tests the motors and sensors.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Start") { _, _ ->
+                diagStatus.text = "Self-test running…"
+                pool.execute {
+                    try {
+                        val ret = ByteBuffer.wrap(r.callService("/BistNode/start_bist", Decode.int32(1))).order(ByteOrder.LITTLE_ENDIAN).int
+                        val res = r.callService("/BistNode/get_bist_result", ByteArray(0))
+                        val n = ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN).int
+                        val text = String(res, 4, minOf(n, res.size - 4), Charsets.UTF_8)
+                        ui.post {
+                            diagStatus.text = "Self-test ${if (ret == 0) "passed" else "reported a problem (code $ret)"}"
+                            AlertDialog.Builder(this).setTitle("Self-test result").setMessage(text.ifBlank { "(no details)" })
+                                .setPositiveButton("OK", null).show()
+                        }
+                    } catch (e: Exception) {
+                        ui.post { diagStatus.text = "Self-test failed: ${e.message}" }
+                    }
+                }
+            }.show()
     }
 
     // ------------------------------------------------------------------ diagnose
@@ -612,8 +754,9 @@ class MainActivity : Activity() {
     private fun onJoystick(x: Float, y: Float) {
         val s = speeds[speedIdx]
         val lin = y * s
-        val ang = -x * s * 4
-        pub?.drive(lin, ang)
+        val ang = -x * s * 4 + yawTrim * lin / 0.1
+        val side = sideTrim * lin / 0.1
+        pub?.drive(lin, ang, side)
         telLin.text = String.format(Locale.US, "%.2f", lin)
         telTurn.text = String.format(Locale.US, "%.2f", ang)
         if (pub?.subscribers?.isEmpty() != false) telSafety.apply { text = "robot not listening"; setTextColor(BAD) }
@@ -694,25 +837,87 @@ class MainActivity : Activity() {
 
     private fun batteryLoop(r: Ros, g: Int) {
         val si = info ?: return
-        val t = si.topics.firstOrNull {
-            it.name.lowercase(Locale.US).contains("batt") && it.pubs.any { p -> p != Ros.CALLER } &&
-                Decode.number(it.type, ByteArray(8)) != null
-        } ?: return
-        var last = 0L
+        val t = si.topics.firstOrNull { it.name == "/SensorNode/simple_battery_status" && it.pubs.isNotEmpty() } ?: return
         while (alive(g)) {
             try {
                 r.subscribe(t).use { s ->
+                    s.setTimeout(90_000) // the robot sends on change, or once a minute
                     while (alive(g)) {
-                        val n = Decode.number(s.type, s.next()) ?: continue
-                        val now = System.currentTimeMillis()
-                        if (now - last < 1000) continue
-                        last = now
-                        val txt = if (n in 0.0..100.0) String.format(Locale.US, "%.0f %%", n) else String.format(Locale.US, "%.2f", n)
-                        ui.post { batteryChip.text = "Battery $txt" }
+                        val st = Decode.statusArray(s.next())
+                        if (st.size < 2) continue
+                        val state = when (st[0]) { 0 -> " · charging"; 2 -> " · full"; else -> "" }
+                        ui.post {
+                            batteryChip.text = "Battery ${st[1]} %$state"
+                            batteryChip.setTextColor(if (st[1] <= 15) BAD else TX)
+                        }
                     }
                 }
             } catch (_: Exception) {
                 try { Thread.sleep(3000) } catch (_: InterruptedException) { return }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ night + dock
+    private fun toggleNight() {
+        val r = ros ?: run { toast("Not connected"); return }
+        val turnOn = !nightOn
+        pool.execute {
+            try {
+                // /CoreNode/adjust_light: 0 down, 1 up, 3 max, 4 auto
+                r.callService("/CoreNode/adjust_light", Decode.int32(if (turnOn) 3 else 4))
+                ui.post {
+                    nightOn = turnOn
+                    nightBtn.text = if (turnOn) "Night IR: max" else "Night IR"
+                    nightBtn.background = rounded(if (turnOn) Color.parseColor("#2A2410") else PANEL, 12)
+                    nightBtn.setTextColor(if (turnOn) ACCENT else TX)
+                }
+            } catch (e: Exception) {
+                ui.post { toast("Night IR failed: ${e.message}") }
+            }
+        }
+    }
+
+    private fun cancelDock() {
+        val d = dockSub
+        dockSub = null
+        if (d != null) pool.execute { d.close() }
+        if (::dockBtn.isInitialized) {
+            dockBtn.text = "Dock"
+            dockBtn.setTextColor(TX)
+        }
+    }
+
+    /** Subscribing to /CoreNode/backing_up starts the robot's own docking; closing it cancels. */
+    private fun toggleDock() {
+        if (dockSub != null) { cancelDock(); toast("Docking cancelled"); return }
+        val r = ros ?: run { toast("Not connected"); return }
+        val t = info?.topics?.firstOrNull { it.name == "/CoreNode/backing_up" && it.pubs.isNotEmpty() }
+            ?: run { toast("This robot has no docking topic"); return }
+        joystick.release()
+        pub?.stop()
+        dockBtn.text = "Docking… (tap to cancel)"
+        dockBtn.setTextColor(ACCENT)
+        pool.execute {
+            try {
+                val s = r.subscribe(t)
+                dockSub = s
+                s.setTimeout(120_000)
+                while (dockSub === s) {
+                    val st = ByteBuffer.wrap(s.next()).order(ByteOrder.LITTLE_ENDIAN).int
+                    val txt = when (st) {
+                        1 -> "looking for the charger"; 2 -> "aligning"; 3 -> "backing in"
+                        4 -> "docked"; 5 -> "failed"; 7 -> "cancelled"; 8 -> "searching again"
+                        else -> null
+                    }
+                    if (txt != null) ui.post { if (dockSub === s) dockBtn.text = "Dock: $txt" }
+                    if (st == 4 || st == 5) {
+                        ui.post { toast(if (st == 4) "Docked" else "Docking failed"); if (dockSub === s) cancelDock() }
+                        break
+                    }
+                }
+            } catch (e: Exception) {
+                ui.post { if (dockSub != null) { toast("Docking stopped: ${e.message}"); cancelDock() } }
             }
         }
     }
