@@ -714,7 +714,7 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on ->
                 showBoxes = on
                 prefs.edit().putBoolean("showBoxes", on).apply()
-                if (!on) { overlay.show(emptyList(), frameW, frameH); diagOverlay?.show(emptyList(), frameW, frameH) }
+                if (!on) { this@MainActivity.overlay.show(emptyList(), frameW, frameH); diagOverlay?.show(emptyList(), frameW, frameH) }
             }
         }
         p.addView(sw1, lp(MATCH, dp(44)))
