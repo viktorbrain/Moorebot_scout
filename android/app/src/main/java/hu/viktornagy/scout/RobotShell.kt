@@ -6,9 +6,10 @@ import java.io.ByteArrayOutputStream
 
 /** Runs one command on the robot over SSH. Blocking: call off the main thread. */
 object RobotShell {
-    fun run(ip: String, password: String, command: String, timeoutMs: Long = 20_000): String {
-        val session = JSch().getSession("root", ip, 22)
+    fun run(ip: String, user: String, password: String, command: String, timeoutMs: Long = 20_000): String {
+        val session = JSch().getSession(user.ifBlank { "root" }, ip, 22)
         session.setPassword(password)
+        session.setConfig("PreferredAuthentications", "password,keyboard-interactive")
         session.setConfig("StrictHostKeyChecking", "no")
         // the robot runs an old SSH server: allow its older algorithms too
         session.setConfig("server_host_key", session.getConfig("server_host_key") + ",ssh-rsa")

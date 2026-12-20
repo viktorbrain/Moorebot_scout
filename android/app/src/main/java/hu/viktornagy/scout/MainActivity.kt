@@ -168,6 +168,7 @@ class MainActivity : Activity() {
     private lateinit var shellOut: TextView
     private lateinit var shellCmd: EditText
     private lateinit var shellPass: EditText
+    private lateinit var shellUser: EditText
     private var inspPanel: View? = null
 
     /** What AI behaviours drive through. Applies the wheel-fault compensation. */
@@ -736,6 +737,14 @@ class MainActivity : Activity() {
         p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
         p.addView(tv("ROBOT SHELL (SSH)", 12f, MUTED, bold = true))
         p.addView(tv("Runs a command on the robot and shows the answer. Use Copy to paste it into the chat. Commands can change the robot, so be careful with your own.", 12f, MUTED))
+        shellUser = EditText(this).apply {
+            setText(prefs.getString("sshUser", "root"))
+            hint = "SSH user (root or linaro)"
+            setHintTextColor(MUTED); setTextColor(TX); textSize = 14f; isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = rounded(FIELD, 12, Color.parseColor("#2C313A")); setPadding(dp(12), 0, dp(12), 0)
+        }
+        p.addView(shellUser, lp(MATCH, dp(44)))
         shellPass = EditText(this).apply {
             setText(prefs.getString("sshPass", "plt"))
             hint = "SSH password (root)"
@@ -812,10 +821,11 @@ class MainActivity : Activity() {
         if (ip.isEmpty()) { toast("Run test first"); return }
         if (cmd.isBlank()) return
         val pw = shellPass.text.toString()
-        prefs.edit().putString("sshPass", pw).apply()
+        val user = shellUser.text.toString().trim().ifBlank { "root" }
+        prefs.edit().putString("sshPass", pw).putString("sshUser", user).apply()
         shellOut.text = "running…"
         pool.execute {
-            val out = try { RobotShell.run(ip, pw, cmd) } catch (e: Exception) { "SSH error: ${e.message}" }
+            val out = try { RobotShell.run(ip, user, pw, cmd) } catch (e: Exception) { "SSH error: ${e.message}" }
             ui.post { shellOut.text = out.ifBlank { "(no output)" } }
         }
     }
