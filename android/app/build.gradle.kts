@@ -14,8 +14,19 @@ android {
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "0.1." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
     }
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file("scout-release.jks")
+            storePassword = "scoutpass"
+            keyAlias = "scout"
+            keyPassword = "scoutpass"
+        }
+    }
     buildTypes {
-        release { isMinifyEnabled = false }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

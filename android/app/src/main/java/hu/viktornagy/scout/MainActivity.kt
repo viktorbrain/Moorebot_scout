@@ -562,8 +562,30 @@ class MainActivity : Activity() {
     }
 
     private fun toggleVision(id: String) {
-        vision.setEnabled(id, !vision.isEnabled(id))
+        val on = !vision.isEnabled(id)
+        if (id == "robot_ai") setRobotAi(on) else vision.setEnabled(id, on)
         paintVision()
+    }
+
+    /**
+     * The robot only PUBLISHES a detection on /CoreNode/obj when that class is enabled in its
+     * monitor setting (person/cat/dog). Turning the app toggle on tells the robot to enable them.
+     */
+    private fun setRobotAi(on: Boolean) {
+        vision.setEnabled("robot_ai", on)
+        val r = ros ?: return
+        val json = if (on)
+            "{\"person\":true,\"cat\":true,\"dog\":true,\"motion\":false,\"zone\":{\"active\":false,\"motion\":false,\"areas\":[]}}"
+        else
+            "{\"person\":false,\"cat\":false,\"dog\":false,\"motion\":false,\"zone\":{\"active\":false,\"motion\":false,\"areas\":[]}}"
+        pool.execute {
+            try {
+                r.callService("/UtilNode/ai_set_detect_setting", Decode.rosString(json))
+                if (on) ui.post { toast("Onboard detection enabled on the robot") }
+            } catch (e: Exception) {
+                ui.post { toast("Could not set detection: ${e.message}") }
+            }
+        }
     }
 
     private fun paintWheelBtn() {
@@ -708,7 +730,7 @@ class MainActivity : Activity() {
         p.addView(tv("The robot's own detector (TensorFlow Lite on its CPU). Boxes are drawn on the live picture.", 12f, MUTED))
         val sw1 = Switch(this).apply {
             text = "Robot detection"; textSize = 15f; setTextColor(TX); isChecked = vision.isEnabled("robot_ai")
-            setOnCheckedChangeListener { _, on -> vision.setEnabled("robot_ai", on); paintVision() }
+            setOnCheckedChangeListener { _, on -> setRobotAi(on); paintVision() }
         }
         val sw2 = Switch(this).apply {
             text = "Show boxes"; textSize = 15f; setTextColor(TX); isChecked = showBoxes
@@ -738,7 +760,7 @@ class MainActivity : Activity() {
         p.addView(tv("ROBOT SHELL (SSH)", 12f, MUTED, bold = true))
         p.addView(tv("Runs a command on the robot and shows the answer. Use Copy to paste it into the chat. Commands can change the robot, so be careful with your own.", 12f, MUTED))
         shellUser = EditText(this).apply {
-            setText(prefs.getString("sshUser", "root"))
+            setText(prefs.getString("sshUser", "linaro"))
             hint = "SSH user (root or linaro)"
             setHintTextColor(MUTED); setTextColor(TX); textSize = 14f; isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -746,7 +768,7 @@ class MainActivity : Activity() {
         }
         p.addView(shellUser, lp(MATCH, dp(44)))
         shellPass = EditText(this).apply {
-            setText(prefs.getString("sshPass", "plt"))
+            setText(prefs.getString("sshPass", "linaro"))
             hint = "SSH password (root)"
             setHintTextColor(MUTED); setTextColor(TX); textSize = 14f; isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -1020,6 +1042,7 @@ class MainActivity : Activity() {
                     ui.post { telOut?.text = "drive error"; toast("Drive setup failed: ${e.message}") }
                 }
                 ui.post { startLoops() }
+                if (vision.isEnabled("robot_ai")) ui.post { setRobotAi(true) }
             } catch (e: Exception) {
                 ui.post {
                     diagStatus.text = "Port 11311 is open but ROS did not answer: ${e.message}"
