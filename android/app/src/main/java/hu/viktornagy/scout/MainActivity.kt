@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -124,6 +125,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
         window.navigationBarColor = BG
+        requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         setContentView(buildRoot())
         pool.execute {
             try {
@@ -221,7 +223,34 @@ class MainActivity : Activity() {
     private fun alive(g: Int) = isResumedNow && generation.get() == g
 
     // ------------------------------------------------------------------ layout
+    /** Phones (smallest width < 600 dp) get a portrait, single-column layout. */
+    private val phone by lazy { resources.configuration.smallestScreenWidthDp < 600 }
+    private var diagScroll: ScrollView? = null
+    private var inspPanel: View? = null
+
     private fun buildRoot(): View {
+        val content = FrameLayout(this)
+        driveView = buildDrive()
+        diagView = buildDiag()
+        content.addView(driveView, FrameLayout.LayoutParams(MATCH, MATCH))
+        content.addView(diagView, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        if (phone) {
+            val root = col().apply { setBackgroundColor(BG) }
+            root.addView(content, lp(MATCH, 0, 1f))
+            root.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)))
+            val bar = row(8).apply {
+                setBackgroundColor(RAIL)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+            }
+            navDrive = btn("Drive", RAIL, MUTED, 15f) { showDrive(true) }
+            navDiag = btn("Diagnose", RAIL, MUTED, 15f) { showDrive(false) }
+            bar.addView(navDrive, lp(0, dp(52), 1f))
+            bar.addView(navDiag, lp(0, dp(52), 1f))
+            root.addView(bar, lp(MATCH, WRAP))
+            return root
+        }
+
         val root = row().apply { setBackgroundColor(BG); gravity = Gravity.NO_GRAVITY }
         val rail = col(8).apply {
             setBackgroundColor(RAIL)
@@ -238,12 +267,6 @@ class MainActivity : Activity() {
         rail.addView(navDiag, lp(dp(76), dp(64)))
         root.addView(rail, lp(dp(92), MATCH))
         root.addView(View(this).apply { setBackgroundColor(LINE) }, lp(dp(1), MATCH))
-
-        val content = FrameLayout(this)
-        driveView = buildDrive()
-        diagView = buildDiag()
-        content.addView(driveView, FrameLayout.LayoutParams(MATCH, MATCH))
-        content.addView(diagView, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(content, lp(0, MATCH, 1f))
         return root
     }
@@ -259,7 +282,8 @@ class MainActivity : Activity() {
     }
 
     private fun buildDrive(): View {
-        val v = col(14).apply { setPadding(dp(22), dp(18), dp(22), dp(20)) }
+        val pad = if (phone) 14 else 22
+        val v = col(if (phone) 12 else 14).apply { setPadding(dp(pad), dp(if (phone) 12 else 18), dp(pad), dp(if (phone) 14 else 20)) }
 
         // header
         val header = row(12)
@@ -267,20 +291,25 @@ class MainActivity : Activity() {
         titles.addView(tv("Scout", 20f, bold = true))
         ipLabel = tv("not connected", 12f, MUTED, mono = true)
         titles.addView(ipLabel)
-        header.addView(titles)
-        header.addView(View(this), lp(0, 1, 1f))
+        header.addView(titles, lp(0, WRAP, 1f))
         statusChip = chip("Not connected", BAD_BG, BAD)
         batteryChip = chip("Battery –")
         latencyChip = chip("– ms").apply { typeface = Typeface.MONOSPACE }
-        header.addView(statusChip)
-        header.addView(batteryChip)
-        header.addView(latencyChip)
-        v.addView(header, lp(MATCH, WRAP))
+        if (phone) {
+            header.addView(latencyChip)
+            v.addView(header, lp(MATCH, WRAP))
+            val chips = row(8)
+            chips.addView(statusChip)
+            chips.addView(batteryChip)
+            v.addView(chips, lp(MATCH, WRAP))
+        } else {
+            header.addView(statusChip)
+            header.addView(batteryChip)
+            header.addView(latencyChip)
+            v.addView(header, lp(MATCH, WRAP))
+        }
 
-        val body = row(16).apply { gravity = Gravity.NO_GRAVITY }
-
-        // camera + telemetry
-        val left = col(12)
+        // camera
         val cam = FrameLayout(this).apply {
             background = rounded(Color.parseColor("#07090B"), 18, LINE)
             clipToOutline = true
@@ -294,31 +323,29 @@ class MainActivity : Activity() {
             background = rounded(Color.parseColor("#B3000000"), 8)
             setPadding(dp(10), dp(5), dp(10), dp(5))
         }
-        cam.addView(cameraLabel, FrameLayout.LayoutParams(WRAP, WRAP).apply { setMargins(dp(14), dp(14), dp(14), 0) })
-        left.addView(cam, lp(MATCH, 0, 1f))
+        cam.addView(cameraLabel, FrameLayout.LayoutParams(WRAP, WRAP).apply { setMargins(dp(12), dp(12), dp(12), 0) })
 
-        val tele = row(10)
+        // telemetry: one row on tablets, 2 x 2 on phones
+        val teleRows = if (phone) listOf(row(8), row(8)) else listOf(row(10))
+        var cellIdx = 0
         fun cell(label: String, value: String): TextView {
             val c = col(2).apply {
                 background = rounded(PANEL, 14, LINE)
-                setPadding(dp(14), dp(10), dp(14), dp(10))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
             }
             c.addView(tv(label, 11f, MUTED, bold = true))
-            val t = tv(value, 17f, bold = true, mono = true).apply { maxLines = 1 }
+            val t = tv(value, if (phone) 15f else 17f, bold = true, mono = true).apply { maxLines = 1 }
             c.addView(t)
-            tele.addView(c, lp(0, WRAP, 1f))
+            teleRows[if (phone) cellIdx / 2 else 0].addView(c, lp(0, WRAP, 1f))
+            cellIdx++
             return t
         }
         telLin = cell("LINEAR m/s", "0.00")
         telTurn = cell("TURN rad/s", "0.00")
         telOut = cell("OUTPUT", "–")
         telSafety = cell("SAFETY", "Dead-man 0.4 s").apply { setTextColor(OK) }
-        left.addView(tele, lp(MATCH, WRAP))
-        body.addView(left, lp(0, MATCH, 1f))
 
         // controls
-        val rightScroll = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false }
-        val right = col(12)
         val card = col(12).apply {
             background = rounded(PANEL, 18, LINE)
             setPadding(dp(16), dp(16), dp(16), dp(16))
@@ -329,7 +356,8 @@ class MainActivity : Activity() {
         lab.addView(tv("hold to move", 12f, TX, mono = true))
         card.addView(lab, lp(MATCH, WRAP))
         joystick = Joystick(this, { x, y -> onJoystick(x, y) }, { onJoystickRelease() })
-        card.addView(joystick, lp(dp(200), dp(200)))
+        val js = if (phone) minOf(260, resources.configuration.screenWidthDp - 80) else 200
+        card.addView(joystick, lp(dp(js), dp(js)))
         val seg = row(6).apply {
             background = rounded(BG, 12)
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -337,29 +365,54 @@ class MainActivity : Activity() {
         speedNames.forEachIndexed { i, n ->
             val b = btn(n, BG, TX) { speedIdx = i; paintSpeeds() }
             speedButtons.add(b)
-            seg.addView(b, lp(0, dp(40), 1f))
+            seg.addView(b, lp(0, dp(44), 1f))
         }
         paintSpeeds()
         card.addView(seg, lp(MATCH, WRAP))
-        right.addView(card, lp(MATCH, WRAP))
 
-        val g1 = row(10)
-        g1.addView(btn("Photo", PANEL, TX) { savePhoto() }, lp(0, dp(60), 1f))
-        g1.addView(btn("Record", PANEL, MUTED) { toast("Recording comes with the video stage") }, lp(0, dp(60), 1f))
-        right.addView(g1, lp(MATCH, WRAP))
-        val g2 = row(10)
+        val photoBtn = btn("Photo", PANEL, TX) { savePhoto() }
+        val recordBtn = btn("Record", PANEL, MUTED) { toast("Recording comes with the video stage") }
         nightBtn = btn("Night IR", PANEL, TX) { toggleNight() }
         dockBtn = btn("Dock", PANEL, TX) { toggleDock() }
-        g2.addView(nightBtn, lp(0, dp(60), 1f))
-        g2.addView(dockBtn, lp(0, dp(60), 1f))
-        right.addView(g2, lp(MATCH, WRAP))
-        right.addView(View(this), lp(MATCH, 0, 1f))
-        right.addView(btn("STOP", STOP, Color.WHITE, 22f) {
+        val stopBtn = btn("STOP", STOP, Color.WHITE, 22f) {
             joystick.release()
             pub?.stop()
             cancelDock()
             toast("Stopped")
-        }, lp(MATCH, dp(76)))
+        }
+
+        if (phone) {
+            // one scrolling column: camera, telemetry, joystick, actions, STOP
+            val camH = ((resources.configuration.screenWidthDp - 2 * pad) * 9) / 16
+            v.addView(cam, lp(MATCH, dp(camH)))
+            teleRows.forEach { v.addView(it, lp(MATCH, WRAP)) }
+            v.addView(card, lp(MATCH, WRAP))
+            val actions = row(8)
+            listOf(photoBtn, nightBtn, dockBtn, recordBtn).forEach { actions.addView(it, lp(0, dp(52), 1f)) }
+            v.addView(actions, lp(MATCH, WRAP))
+            v.addView(stopBtn, lp(MATCH, dp(68)))
+            return ScrollView(this).apply { isFillViewport = true; addView(v) }
+        }
+
+        val body = row(16).apply { gravity = Gravity.NO_GRAVITY }
+        val left = col(12)
+        left.addView(cam, lp(MATCH, 0, 1f))
+        left.addView(teleRows[0], lp(MATCH, WRAP))
+        body.addView(left, lp(0, MATCH, 1f))
+
+        val rightScroll = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false }
+        val right = col(12)
+        right.addView(card, lp(MATCH, WRAP))
+        val g1 = row(10)
+        g1.addView(photoBtn, lp(0, dp(60), 1f))
+        g1.addView(recordBtn, lp(0, dp(60), 1f))
+        right.addView(g1, lp(MATCH, WRAP))
+        val g2 = row(10)
+        g2.addView(nightBtn, lp(0, dp(60), 1f))
+        g2.addView(dockBtn, lp(0, dp(60), 1f))
+        right.addView(g2, lp(MATCH, WRAP))
+        right.addView(View(this), lp(MATCH, 0, 1f))
+        right.addView(stopBtn, lp(MATCH, dp(76)))
         rightScroll.addView(right, FrameLayout.LayoutParams(MATCH, WRAP))
         body.addView(rightScroll, lp(dp(300), MATCH))
 
@@ -376,17 +429,15 @@ class MainActivity : Activity() {
     }
 
     private fun buildDiag(): View {
-        val v = col(12).apply { setPadding(dp(22), dp(18), dp(22), dp(20)) }
+        val pad = if (phone) 14 else 22
+        val v = col(12).apply { setPadding(dp(pad), dp(if (phone) 12 else 18), dp(pad), dp(if (phone) 14 else 20)) }
 
-        val header = row(12)
         val titles = col()
         titles.addView(tv("Diagnostics", 20f, bold = true))
         titles.addView(tv("Checks the robot directly over Wi-Fi: no account, no cloud", 12f, MUTED))
-        header.addView(titles, lp(0, WRAP, 1f))
-        header.addView(tv("Robot IP", 13f, MUTED))
         ipEdit = EditText(this).apply {
             setText(prefs.getString("ip", "") ?: "")
-            hint = "192.168.1.x"
+            hint = "Robot IP, e.g. 10.42.0.1"
             setHintTextColor(MUTED)
             setTextColor(TX)
             textSize = 15f
@@ -396,48 +447,65 @@ class MainActivity : Activity() {
             background = rounded(FIELD, 12, Color.parseColor("#2C313A"))
             setPadding(dp(12), 0, dp(12), 0)
         }
-        header.addView(ipEdit, lp(dp(180), dp(44)))
-        header.addView(btn("Scan network", CHIP, TX) { scan() }, lp(WRAP, dp(44)))
-        header.addView(btn("Run test", ACCENT, RAIL) {
+        val scanBtn = btn("Scan network", CHIP, TX) { scan() }
+        val runBtn = btn("Run test", ACCENT, RAIL) {
             val ip = ipEdit.text.toString().trim()
             if (ip.isEmpty()) toast("Enter the robot IP or tap Scan network") else runTest(ip, quiet = false)
-        }, lp(WRAP, dp(44)))
-        v.addView(header, lp(MATCH, WRAP))
+        }
+        if (phone) {
+            v.addView(titles, lp(MATCH, WRAP))
+            val r1 = row(8)
+            r1.addView(ipEdit, lp(0, dp(48), 1f))
+            r1.addView(runBtn, lp(WRAP, dp(48)))
+            v.addView(r1, lp(MATCH, WRAP))
+            v.addView(scanBtn, lp(MATCH, dp(48)))
+        } else {
+            val header = row(12)
+            header.addView(titles, lp(0, WRAP, 1f))
+            header.addView(tv("Robot IP", 13f, MUTED))
+            header.addView(ipEdit, lp(dp(180), dp(44)))
+            header.addView(scanBtn, lp(WRAP, dp(44)))
+            header.addView(runBtn, lp(WRAP, dp(44)))
+            v.addView(header, lp(MATCH, WRAP))
+        }
 
         diagStatus = tv("Enter the robot's IP (see your router's device list) or tap Scan network.", 13f, MUTED)
         v.addView(diagStatus, lp(MATCH, WRAP))
 
-        val prow = row(10)
-        ports.forEach { (p, n) ->
-            val c = tv("$p\n$n", 13f, TX, mono = true).apply {
+        // ports: 6 in a row on tablets, 3 x 2 on phones
+        val prows = if (phone) listOf(row(8), row(8)) else listOf(row(10))
+        ports.forEachIndexed { i, (p, n) ->
+            val c = tv("$p\n$n", if (phone) 12f else 13f, TX, mono = true).apply {
                 background = rounded(PANEL, 14, LINE)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
             }
             portCells.add(c)
-            prow.addView(c, lp(0, WRAP, 1f))
+            prows[if (phone) i / 3 else 0].addView(c, lp(0, WRAP, 1f))
         }
-        v.addView(prow, lp(MATCH, WRAP))
+        prows.forEach { v.addView(it, lp(MATCH, WRAP)) }
 
-        val body = row(16).apply { gravity = Gravity.NO_GRAVITY }
+        // topics
         val topics = col(8).apply {
             background = rounded(PANEL, 18, LINE)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(if (phone) 12 else 16), dp(14), dp(if (phone) 12 else 16), dp(14))
         }
         masterLine = tv("ROS MASTER  ·  not tested", 12f, MUTED, bold = true)
         topics.addView(masterLine)
         val hdr = row(8)
         hdr.addView(tv("TOPIC  /  TYPE", 11f, MUTED, bold = true), lp(0, WRAP, 1f))
-        hdr.addView(tv("PUB/SUB", 11f, MUTED, bold = true), lp(dp(70), WRAP))
-        hdr.addView(View(this), lp(dp(84), 1))
+        hdr.addView(tv("PUB/SUB", 11f, MUTED, bold = true), lp(dp(if (phone) 56 else 70), WRAP))
+        hdr.addView(View(this), lp(dp(if (phone) 72 else 84), 1))
         topics.addView(hdr, lp(MATCH, WRAP))
         topicList = col()
-        topics.addView(ScrollView(this).apply { addView(topicList) }, lp(MATCH, 0, 1f))
-        body.addView(topics, lp(0, MATCH, 1f))
+        if (phone) topics.addView(topicList, lp(MATCH, WRAP))
+        else topics.addView(ScrollView(this).apply { addView(topicList) }, lp(MATCH, 0, 1f))
 
+        // inspector
         val insp = col(10).apply {
             background = rounded(PANEL, 18, LINE)
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
+        inspPanel = insp
         insp.addView(tv("INSPECTOR", 12f, MUTED, bold = true))
         inspName = tv("Tap Grab on a topic", 15f, ACCENT, bold = true, mono = true)
         inspMeta = tv("", 12f, MUTED, mono = true)
@@ -463,9 +531,26 @@ class MainActivity : Activity() {
         b.addView(btn("Grab again", BTN, TX) { inspected?.let { grab(it) } }, lp(0, dp(44), 1f))
         b.addView(btn("Copy report", BTN, TX) { copyReport() }, lp(0, dp(44), 1f))
         insp.addView(b, lp(MATCH, WRAP))
-        buildTools(insp)
-        body.addView(ScrollView(this).apply { addView(insp) }, lp(dp(360), MATCH))
 
+        if (phone) {
+            // inspector first (Grab scrolls up to it), then topics, then tools
+            v.addView(insp, lp(MATCH, WRAP))
+            v.addView(topics, lp(MATCH, WRAP))
+            val tools = col(10).apply {
+                background = rounded(PANEL, 18, LINE)
+                setPadding(dp(16), dp(6), dp(16), dp(14))
+            }
+            buildTools(tools)
+            v.addView(tools, lp(MATCH, WRAP))
+            val sc = ScrollView(this).apply { addView(v) }
+            diagScroll = sc
+            return sc
+        }
+
+        buildTools(insp)
+        val body = row(16).apply { gravity = Gravity.NO_GRAVITY }
+        body.addView(topics, lp(0, MATCH, 1f))
+        body.addView(ScrollView(this).apply { addView(insp) }, lp(dp(360), MATCH))
         v.addView(body, lp(MATCH, 0, 1f))
         return v
     }
@@ -669,9 +754,11 @@ class MainActivity : Activity() {
             names.addView(tv(t.type, 12f, MUTED, mono = true).apply { maxLines = 1 })
             r.addView(names, lp(0, WRAP, 1f))
             val pubs = t.pubs.count { it != Ros.CALLER }
-            r.addView(tv("$pubs / ${t.subs.size}", 12f, Color.parseColor("#C9CED6"), mono = true), lp(dp(70), WRAP))
-            if (pubs > 0) r.addView(btn("Grab", BTN, TX, 12f) { grab(t) }, lp(dp(84), dp(40)))
-            else r.addView(View(this), lp(dp(84), dp(40)))
+            val pw = if (phone) 56 else 70
+            val bw = if (phone) 72 else 84
+            r.addView(tv("$pubs / ${t.subs.size}", 12f, Color.parseColor("#C9CED6"), mono = true), lp(dp(pw), WRAP))
+            if (pubs > 0) r.addView(btn("Grab", BTN, TX, 12f) { grab(t) }, lp(dp(bw), dp(40)))
+            else r.addView(View(this), lp(dp(bw), dp(40)))
             topicList.addView(r, lp(MATCH, WRAP))
             topicList.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)))
         }
@@ -685,6 +772,7 @@ class MainActivity : Activity() {
         inspValue.text = "waiting for a message…"
         inspHex.text = ""
         inspImage.visibility = View.GONE
+        if (phone) inspPanel?.let { p -> diagScroll?.smoothScrollTo(0, p.top) }
         pool.execute {
             try {
                 val (d, type) = r.subscribe(t).use { s -> s.next() to s.type }

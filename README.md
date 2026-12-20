@@ -10,6 +10,8 @@ still runs its own ROS1 master on port 11311. These tools talk to it directly ov
 
 ## Scout Control (Android tablet)
 
+**Phones and tablets:** tablets get a landscape layout and phones a portrait one with a bottom bar.
+
 **Get the APK:** every push to `main` builds it on GitHub (Actions → *Build Android APK*) and creates a
 release. On the tablet, open the repo's **Releases → latest**, download `ScoutControl-build-N.apk`,
 and allow "install unknown apps" for your browser.
