@@ -1,0 +1,40 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Build debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk ScoutControl-build-${{ github.run_number }}.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScoutControl-build-${{ github.run_number }}
+          path: ScoutControl-build-${{ github.run_number }}.apk
+      - name: Publish as GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Scout Control build ${{ github.run_number }}
+          body: Debug build of the Scout Control tablet app. Download the APK below and install it on the tablet.
+          files: ScoutControl-build-${{ github.run_number }}.apk
+          make_latest: "true"

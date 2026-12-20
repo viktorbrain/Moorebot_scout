@@ -1,47 +1,50 @@
 # Moorebot Scout – local tools
 
 Cloud-free tools for the Moorebot Scout. The Moorebot login servers no longer work, but the robot
-still runs its own ROS1 master on port 11311, which these tools talk to directly over your local network.
+still runs its own ROS1 master on port 11311. These tools talk to it directly over your local Wi-Fi.
 
-## Scout Tester (`scout_tester.py`)
+| Folder | What |
+|---|---|
+| `android/` | **Scout Control**, the Android tablet app (Kotlin, no extra libraries) |
+| `pc-tester/` | `scout_tester.py`, a PC tool with a phone web page; Python standard library only |
 
-A small Python program you run on a PC. You then open its page on your phone.
+## Scout Control (Android tablet)
 
-- Port check: SSH 22, ROS master 11311, rosbridge 9090, HTTP, RTSP
-- Lists ROS nodes, topics (with message types) and services
-- **Grab**: reads one message from any topic and shows the value or text, a picture if the message holds a JPEG, and a hex dump
-- **Drive test**: hold-to-drive pad that publishes `geometry_msgs/Twist` (e.g. `/cmd_vel`). It sends zero
-  velocity as soon as you let go, switch apps or lose the connection; each command lasts at most 0.4 s
+**Get the APK:** every push to `main` builds it on GitHub (Actions → *Build Android APK*) and creates a
+release. On the tablet, open the repo's **Releases → latest**, download `ScoutControl-build-N.apk`,
+and allow "install unknown apps" for your browser.
 
-### Run
+**Drive**
+- Joystick with a dead-man timer: each command lasts 0.4 s, and the robot stops as soon as you let go,
+  switch apps or lose the connection
+- Slow / Normal / Fast speed and a big STOP button
+- Live camera from the robot's JPEG topic (if it has one), Photo saves the current frame
+- Status, battery (if a battery topic exists) and network delay
 
-Requires Python 3.8+ and nothing else (standard library only).
+**Diagnose**
+- Scan the Wi-Fi for the robot (port 11311) or type its IP
+- Port check: SSH 22, ROS 11311, rosbridge 9090, HTTP, RTSP
+- All nodes, topics and services; **Grab** shows one message as a value, a picture or hex
+- **Copy report** copies everything to the clipboard, so you can paste it into a chat
+
+Not yet: H.264 video, recording, night vision and dock. These need the real topic and service names
+from a Diagnose report.
+
+How it works: the app is itself a small ROS1 node. It uses XML-RPC to talk to the master, TCPROS to
+read topics, and runs its own XML-RPC and TCPROS server so the robot can subscribe to `/cmd_vel`.
+The tablet must be on the same Wi-Fi as the robot.
+
+## PC tester
 
 ```
-python scout_tester.py                 # web page on port 8000
-python scout_tester.py --ip 192.168.1.50 --port 8000
+python pc-tester/scout_tester.py            # then open http://<PC-IP>:8000 on a phone
 ```
+On Windows, click **Allow** at the firewall prompt (needed for the drive test).
 
-It prints two addresses, one for this PC and one for your phone (`http://<PC-IP>:8000`). PC, phone and robot
-must be on the same Wi-Fi. On Windows, click **Allow** at the firewall prompt (private networks). The robot
-has to connect back to the PC for the drive test, so the firewall must not block Python.
-
-Tip: open the page in Chrome on Android and use "Add to Home screen" to get an app-like shortcut.
-
-### Why not a pure phone app / PWA?
-
-A browser can't open the raw TCP connections ROS1 uses (XML-RPC with no CORS + TCPROS), and an HTTPS page
-can't reach `http://192.168.x.x` at all. So the PC does the ROS communication and the phone shows the page.
-A native Android app could talk to the robot directly. The same protocol code (`grab()`, `TwistPublisher`)
-ports to Kotlin in a straightforward way.
-
-### Troubleshooting
+## Troubleshooting
 
 | Symptom | Meaning |
 |---|---|
 | 11311 closed | Wrong IP, robot asleep/off, or it's on a different network |
-| ROS master connected but topics fail | Node addresses are rewritten to the robot IP; check that ports above 30000 aren't blocked |
-| Drive: "no subscriber connected yet" | The robot couldn't connect back to the PC, usually because of the Windows firewall |
+| "robot not listening" while driving | The robot didn't connect back to the tablet/PC (firewall, guest Wi-Fi isolation) |
 | 22 open | SSH works (`ssh root@<IP>`, password reported by the community as `plt`; at your own risk) |
-
-Tested against a simulated ROS1 robot (master, publisher, Twist subscriber); not yet on real hardware.

@@ -1,0 +1,719 @@
+package hu.viktornagy.scout
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.res.ColorStateList
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class MainActivity : Activity() {
+    // Palette (same as the design canvas)
+    private val BG = Color.parseColor("#0E1013")
+    private val RAIL = Color.parseColor("#121519")
+    private val PANEL = Color.parseColor("#171A1F")
+    private val LINE = Color.parseColor("#23272E")
+    private val FIELD = Color.parseColor("#0A0C0F")
+    private val CHIP = Color.parseColor("#1B1F25")
+    private val BTN = Color.parseColor("#22262D")
+    private val TX = Color.parseColor("#E9EBEF")
+    private val MUTED = Color.parseColor("#9AA1AD")
+    private val ACCENT = Color.parseColor("#F5A524")
+    private val OK = Color.parseColor("#3ECF8E")
+    private val OK_BG = Color.parseColor("#133227")
+    private val BAD = Color.parseColor("#FF8A8A")
+    private val BAD_BG = Color.parseColor("#3A1A1C")
+    private val STOP = Color.parseColor("#E5484D")
+
+    private val ports = listOf(22 to "SSH", 11311 to "ROS master", 9090 to "rosbridge", 80 to "HTTP", 8080 to "HTTP alt", 554 to "RTSP video")
+    private val speeds = doubleArrayOf(0.08, 0.15, 0.30)
+    private val speedNames = listOf("Slow", "Normal", "Fast")
+
+    private val ui = Handler(Looper.getMainLooper())
+    private val pool = Executors.newCachedThreadPool()
+    private val generation = AtomicInteger(0)
+    private lateinit var prefs: SharedPreferences
+
+    @Volatile private var ros: Ros? = null
+    @Volatile private var info: SystemInfo? = null
+    @Volatile private var pub: TwistPublisher? = null
+    @Volatile private var isResumedNow = false
+    @Volatile private var lastJpeg: ByteArray? = null
+    private var speedIdx = 1
+    private var inspected: TopicInfo? = null
+    private var portState = ports.map { "?" }.toMutableList()
+
+    // Views
+    private lateinit var driveView: View
+    private lateinit var diagView: View
+    private lateinit var navDrive: Button
+    private lateinit var navDiag: Button
+    private lateinit var ipLabel: TextView
+    private lateinit var statusChip: TextView
+    private lateinit var batteryChip: TextView
+    private lateinit var latencyChip: TextView
+    private lateinit var cameraImage: ImageView
+    private lateinit var cameraLabel: TextView
+    private lateinit var telLin: TextView
+    private lateinit var telTurn: TextView
+    private lateinit var telOut: TextView
+    private lateinit var telSafety: TextView
+    private lateinit var joystick: Joystick
+    private val speedButtons = ArrayList<Button>()
+    private lateinit var ipEdit: EditText
+    private lateinit var diagStatus: TextView
+    private val portCells = ArrayList<TextView>()
+    private lateinit var masterLine: TextView
+    private lateinit var topicList: LinearLayout
+    private lateinit var inspName: TextView
+    private lateinit var inspMeta: TextView
+    private lateinit var inspValue: TextView
+    private lateinit var inspImage: ImageView
+    private lateinit var inspHex: TextView
+
+    // ------------------------------------------------------------------ lifecycle
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("scout", Context.MODE_PRIVATE)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.statusBarColor = BG
+        window.navigationBarColor = BG
+        setContentView(buildRoot())
+        pool.execute {
+            try {
+                pub = TwistPublisher { msg -> ui.post { telOut.text = msg } }
+            } catch (e: Exception) {
+                ui.post { toast("Drive publisher failed: ${e.message}") }
+            }
+        }
+        val ip = prefs.getString("ip", "") ?: ""
+        if (ip.isNotEmpty()) {
+            showDrive(true)
+            runTest(ip, quiet = true)
+        } else {
+            showDrive(false)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isResumedNow = true
+        startLoops()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isResumedNow = false
+        generation.incrementAndGet()
+        if (::joystick.isInitialized) joystick.release()
+        pub?.stop()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        val p = pub
+        pool.execute { p?.shutdown() }
+        pool.shutdown()
+    }
+
+    // ------------------------------------------------------------------ helpers
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, radius: Int, stroke: Int? = null) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+        if (stroke != null) setStroke(dp(1), stroke)
+    }
+
+    private fun tv(text: String, sp: Float, color: Int = TX, bold: Boolean = false, mono: Boolean = false) =
+        TextView(this).apply {
+            this.text = text
+            textSize = sp
+            setTextColor(color)
+            typeface = Typeface.create(if (mono) Typeface.MONOSPACE else Typeface.SANS_SERIF, if (bold) Typeface.BOLD else Typeface.NORMAL)
+        }
+
+    private fun btn(text: String, bg: Int, fg: Int, sp: Float = 14f, onClick: () -> Unit) = Button(this).apply {
+        this.text = text
+        isAllCaps = false
+        textSize = sp
+        setTextColor(fg)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        background = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), rounded(bg, 12), null)
+        stateListAnimator = null
+        minHeight = dp(44)
+        minWidth = 0
+        minimumWidth = 0
+        minimumHeight = dp(44)
+        setPadding(dp(14), 0, dp(14), 0)
+        setOnClickListener { onClick() }
+    }
+
+    private fun lp(w: Int, h: Int, weight: Float = 0f) = LinearLayout.LayoutParams(w, h, weight)
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private fun row(gapDp: Int = 0) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        if (gapDp > 0) {
+            showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+            dividerDrawable = GradientDrawable().apply { setSize(dp(gapDp), dp(gapDp)); setColor(Color.TRANSPARENT) }
+        }
+    }
+
+    private fun col(gapDp: Int = 0) = row(gapDp).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.NO_GRAVITY }
+
+    private fun chip(text: String, bg: Int = CHIP, fg: Int = TX) = tv(text, 13f, fg, bold = true).apply {
+        background = rounded(bg, 99)
+        setPadding(dp(14), dp(7), dp(14), dp(7))
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    private fun alive(g: Int) = isResumedNow && generation.get() == g
+
+    // ------------------------------------------------------------------ layout
+    private fun buildRoot(): View {
+        val root = row().apply { setBackgroundColor(BG); gravity = Gravity.NO_GRAVITY }
+        val rail = col(8).apply {
+            setBackgroundColor(RAIL)
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(20), 0, dp(20))
+        }
+        rail.addView(tv("S", 18f, RAIL, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(ACCENT, 12)
+        }, lp(dp(44), dp(44)).apply { bottomMargin = dp(18) })
+        navDrive = btn("Drive", RAIL, MUTED, 13f) { showDrive(true) }
+        navDiag = btn("Diagnose", RAIL, MUTED, 13f) { showDrive(false) }
+        rail.addView(navDrive, lp(dp(76), dp(64)))
+        rail.addView(navDiag, lp(dp(76), dp(64)))
+        root.addView(rail, lp(dp(92), MATCH))
+        root.addView(View(this).apply { setBackgroundColor(LINE) }, lp(dp(1), MATCH))
+
+        val content = FrameLayout(this)
+        driveView = buildDrive()
+        diagView = buildDiag()
+        content.addView(driveView, FrameLayout.LayoutParams(MATCH, MATCH))
+        content.addView(diagView, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(content, lp(0, MATCH, 1f))
+        return root
+    }
+
+    private fun showDrive(drive: Boolean) {
+        driveView.visibility = if (drive) View.VISIBLE else View.GONE
+        diagView.visibility = if (drive) View.GONE else View.VISIBLE
+        navDrive.background = rounded(if (drive) BTN else RAIL, 14)
+        navDrive.setTextColor(if (drive) ACCENT else MUTED)
+        navDiag.background = rounded(if (!drive) BTN else RAIL, 14)
+        navDiag.setTextColor(if (!drive) ACCENT else MUTED)
+        if (!drive && ::joystick.isInitialized) joystick.release()
+    }
+
+    private fun buildDrive(): View {
+        val v = col(14).apply { setPadding(dp(22), dp(18), dp(22), dp(20)) }
+
+        // header
+        val header = row(12)
+        val titles = col()
+        titles.addView(tv("Scout", 20f, bold = true))
+        ipLabel = tv("not connected", 12f, MUTED, mono = true)
+        titles.addView(ipLabel)
+        header.addView(titles)
+        header.addView(View(this), lp(0, 1, 1f))
+        statusChip = chip("Not connected", BAD_BG, BAD)
+        batteryChip = chip("Battery –")
+        latencyChip = chip("– ms").apply { typeface = Typeface.MONOSPACE }
+        header.addView(statusChip)
+        header.addView(batteryChip)
+        header.addView(latencyChip)
+        v.addView(header, lp(MATCH, WRAP))
+
+        val body = row(16).apply { gravity = Gravity.NO_GRAVITY }
+
+        // camera + telemetry
+        val left = col(12)
+        val cam = FrameLayout(this).apply {
+            background = rounded(Color.parseColor("#07090B"), 18, LINE)
+            clipToOutline = true
+        }
+        cameraImage = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Robot camera"
+        }
+        cam.addView(cameraImage, FrameLayout.LayoutParams(MATCH, MATCH))
+        cameraLabel = tv("Camera: connecting…", 12f, Color.parseColor("#C9CED6"), mono = true).apply {
+            background = rounded(Color.parseColor("#B3000000"), 8)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+        }
+        cam.addView(cameraLabel, FrameLayout.LayoutParams(WRAP, WRAP).apply { setMargins(dp(14), dp(14), dp(14), 0) })
+        left.addView(cam, lp(MATCH, 0, 1f))
+
+        val tele = row(10)
+        fun cell(label: String, value: String): TextView {
+            val c = col(2).apply {
+                background = rounded(PANEL, 14, LINE)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+            }
+            c.addView(tv(label, 11f, MUTED, bold = true))
+            val t = tv(value, 17f, bold = true, mono = true).apply { maxLines = 1 }
+            c.addView(t)
+            tele.addView(c, lp(0, WRAP, 1f))
+            return t
+        }
+        telLin = cell("LINEAR m/s", "0.00")
+        telTurn = cell("TURN rad/s", "0.00")
+        telOut = cell("OUTPUT", "–")
+        telSafety = cell("SAFETY", "Dead-man 0.4 s").apply { setTextColor(OK) }
+        left.addView(tele, lp(MATCH, WRAP))
+        body.addView(left, lp(0, MATCH, 1f))
+
+        // controls
+        val rightScroll = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false }
+        val right = col(12)
+        val card = col(12).apply {
+            background = rounded(PANEL, 18, LINE)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val lab = row()
+        lab.addView(tv("DRIVE", 12f, MUTED, bold = true), lp(0, WRAP, 1f))
+        lab.addView(tv("hold to move", 12f, TX, mono = true))
+        card.addView(lab, lp(MATCH, WRAP))
+        joystick = Joystick(this, { x, y -> onJoystick(x, y) }, { onJoystickRelease() })
+        card.addView(joystick, lp(dp(200), dp(200)))
+        val seg = row(6).apply {
+            background = rounded(BG, 12)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        speedNames.forEachIndexed { i, n ->
+            val b = btn(n, BG, TX) { speedIdx = i; paintSpeeds() }
+            speedButtons.add(b)
+            seg.addView(b, lp(0, dp(40), 1f))
+        }
+        paintSpeeds()
+        card.addView(seg, lp(MATCH, WRAP))
+        right.addView(card, lp(MATCH, WRAP))
+
+        val g1 = row(10)
+        g1.addView(btn("Photo", PANEL, TX) { savePhoto() }, lp(0, dp(60), 1f))
+        g1.addView(btn("Record", PANEL, MUTED) { toast("Recording comes with the video stage") }, lp(0, dp(60), 1f))
+        right.addView(g1, lp(MATCH, WRAP))
+        val g2 = row(10)
+        g2.addView(btn("Night", PANEL, MUTED) { toast("Night vision: topic not mapped yet. Send me a Diagnose report") }, lp(0, dp(60), 1f))
+        g2.addView(btn("Dock", PANEL, MUTED) { toast("Dock: service not mapped yet. Send me a Diagnose report") }, lp(0, dp(60), 1f))
+        right.addView(g2, lp(MATCH, WRAP))
+        right.addView(View(this), lp(MATCH, 0, 1f))
+        right.addView(btn("STOP", STOP, Color.WHITE, 22f) {
+            joystick.release()
+            pub?.stop()
+            toast("Stopped")
+        }, lp(MATCH, dp(76)))
+        rightScroll.addView(right, FrameLayout.LayoutParams(MATCH, WRAP))
+        body.addView(rightScroll, lp(dp(300), MATCH))
+
+        v.addView(body, lp(MATCH, 0, 1f))
+        return v
+    }
+
+    private fun paintSpeeds() {
+        speedButtons.forEachIndexed { i, b ->
+            val on = i == speedIdx
+            b.background = rounded(if (on) ACCENT else BG, 9)
+            b.setTextColor(if (on) RAIL else Color.parseColor("#C9CED6"))
+        }
+    }
+
+    private fun buildDiag(): View {
+        val v = col(12).apply { setPadding(dp(22), dp(18), dp(22), dp(20)) }
+
+        val header = row(12)
+        val titles = col()
+        titles.addView(tv("Diagnostics", 20f, bold = true))
+        titles.addView(tv("Checks the robot directly over Wi-Fi: no account, no cloud", 12f, MUTED))
+        header.addView(titles, lp(0, WRAP, 1f))
+        header.addView(tv("Robot IP", 13f, MUTED))
+        ipEdit = EditText(this).apply {
+            setText(prefs.getString("ip", "") ?: "")
+            hint = "192.168.1.x"
+            setHintTextColor(MUTED)
+            setTextColor(TX)
+            textSize = 15f
+            typeface = Typeface.MONOSPACE
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            background = rounded(FIELD, 12, Color.parseColor("#2C313A"))
+            setPadding(dp(12), 0, dp(12), 0)
+        }
+        header.addView(ipEdit, lp(dp(180), dp(44)))
+        header.addView(btn("Scan network", CHIP, TX) { scan() }, lp(WRAP, dp(44)))
+        header.addView(btn("Run test", ACCENT, RAIL) {
+            val ip = ipEdit.text.toString().trim()
+            if (ip.isEmpty()) toast("Enter the robot IP or tap Scan network") else runTest(ip, quiet = false)
+        }, lp(WRAP, dp(44)))
+        v.addView(header, lp(MATCH, WRAP))
+
+        diagStatus = tv("Enter the robot's IP (see your router's device list) or tap Scan network.", 13f, MUTED)
+        v.addView(diagStatus, lp(MATCH, WRAP))
+
+        val prow = row(10)
+        ports.forEach { (p, n) ->
+            val c = tv("$p\n$n", 13f, TX, mono = true).apply {
+                background = rounded(PANEL, 14, LINE)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            portCells.add(c)
+            prow.addView(c, lp(0, WRAP, 1f))
+        }
+        v.addView(prow, lp(MATCH, WRAP))
+
+        val body = row(16).apply { gravity = Gravity.NO_GRAVITY }
+        val topics = col(8).apply {
+            background = rounded(PANEL, 18, LINE)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        masterLine = tv("ROS MASTER  ·  not tested", 12f, MUTED, bold = true)
+        topics.addView(masterLine)
+        val hdr = row(8)
+        hdr.addView(tv("TOPIC  /  TYPE", 11f, MUTED, bold = true), lp(0, WRAP, 1f))
+        hdr.addView(tv("PUB/SUB", 11f, MUTED, bold = true), lp(dp(70), WRAP))
+        hdr.addView(View(this), lp(dp(84), 1))
+        topics.addView(hdr, lp(MATCH, WRAP))
+        topicList = col()
+        topics.addView(ScrollView(this).apply { addView(topicList) }, lp(MATCH, 0, 1f))
+        body.addView(topics, lp(0, MATCH, 1f))
+
+        val insp = col(10).apply {
+            background = rounded(PANEL, 18, LINE)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        insp.addView(tv("INSPECTOR", 12f, MUTED, bold = true))
+        inspName = tv("Tap Grab on a topic", 15f, ACCENT, bold = true, mono = true)
+        inspMeta = tv("", 12f, MUTED, mono = true)
+        insp.addView(inspName)
+        insp.addView(inspMeta)
+        val valueBox = col(4).apply { background = rounded(FIELD, 12); setPadding(dp(12), dp(12), dp(12), dp(12)) }
+        valueBox.addView(tv("VALUE", 11f, MUTED, bold = true))
+        inspValue = tv("–", 20f, bold = true, mono = true)
+        valueBox.addView(inspValue)
+        insp.addView(valueBox, lp(MATCH, WRAP))
+        inspImage = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+            contentDescription = "Picture from the topic"
+        }
+        insp.addView(inspImage, lp(MATCH, dp(160)))
+        val hexBox = col(4).apply { background = rounded(FIELD, 12); setPadding(dp(12), dp(12), dp(12), dp(12)) }
+        hexBox.addView(tv("RAW (HEX)", 11f, MUTED, bold = true))
+        inspHex = tv("", 12f, Color.parseColor("#C9CED6"), mono = true)
+        hexBox.addView(inspHex)
+        insp.addView(hexBox, lp(MATCH, WRAP))
+        val b = row(8)
+        b.addView(btn("Grab again", BTN, TX) { inspected?.let { grab(it) } }, lp(0, dp(44), 1f))
+        b.addView(btn("Copy report", BTN, TX) { copyReport() }, lp(0, dp(44), 1f))
+        insp.addView(b, lp(MATCH, WRAP))
+        body.addView(ScrollView(this).apply { addView(insp) }, lp(dp(360), MATCH))
+
+        v.addView(body, lp(MATCH, 0, 1f))
+        return v
+    }
+
+    // ------------------------------------------------------------------ diagnose
+    private fun paintPorts() {
+        ports.forEachIndexed { i, (p, n) ->
+            val s = portState[i]
+            val c = portCells[i]
+            c.text = "$p  ${if (s == "open") "open" else if (s == "closed") "closed" else "…"}\n$n"
+            c.background = rounded(if (s == "open") OK_BG else if (s == "closed") BAD_BG else PANEL, 14, LINE)
+            c.setTextColor(if (s == "open") OK else if (s == "closed") BAD else TX)
+        }
+    }
+
+    private fun runTest(ip: String, quiet: Boolean) {
+        prefs.edit().putString("ip", ip).apply()
+        ipEdit.setText(ip)
+        ipLabel.text = "$ip · ROS master :${Ros.MASTER_PORT}"
+        diagStatus.text = "Testing $ip …"
+        portState = ports.map { "?" }.toMutableList()
+        paintPorts()
+        pool.execute {
+            val futures = ports.map { (p, _) -> pool.submit<Boolean> { Ros.portOpen(ip, p) } }
+            val res = futures.map { try { it.get(3, TimeUnit.SECONDS) } catch (_: Exception) { false } }
+            ui.post {
+                portState = res.map { if (it) "open" else "closed" }.toMutableList()
+                paintPorts()
+            }
+            if (!res[1]) {
+                ui.post {
+                    diagStatus.text = "Port 11311 is closed: wrong IP, robot asleep, or not on this Wi-Fi."
+                    masterLine.text = "ROS MASTER  ·  not reachable"
+                    setStatus(false, "Not connected")
+                    if (quiet) toast("Robot not reachable at $ip")
+                }
+                return@execute
+            }
+            try {
+                val r = Ros(ip)
+                val si = r.systemInfo()
+                ros = r
+                info = si
+                ui.post {
+                    diagStatus.text = "Connected to $ip. Tap Grab on any topic to see what it sends."
+                    masterLine.text = "ROS MASTER  ·  connected  ·  ${si.nodes.size} nodes · ${si.topics.size} topics · ${si.services.size} services"
+                    fillTopics(si)
+                    setStatus(true, "Connected · local, no cloud")
+                }
+                val tt = twistTopic(si)
+                try {
+                    pub?.ensure(ip, tt)
+                    ui.post { telOut.text = tt }
+                } catch (e: Exception) {
+                    ui.post { telOut.text = "drive error" ; toast("Drive setup failed: ${e.message}") }
+                }
+                ui.post { startLoops() }
+            } catch (e: Exception) {
+                ui.post {
+                    diagStatus.text = "Port 11311 is open but ROS did not answer: ${e.message}"
+                    masterLine.text = "ROS MASTER  ·  error"
+                    setStatus(false, "ROS error")
+                }
+            }
+        }
+    }
+
+    private fun twistTopic(si: SystemInfo): String {
+        val cands = si.topics.filter { it.type == TwistPublisher.TYPE && it.subs.any { s -> s != Ros.CALLER } }
+        return cands.firstOrNull { it.name == "/cmd_vel" }?.name ?: cands.firstOrNull()?.name ?: "/cmd_vel"
+    }
+
+    private fun fillTopics(si: SystemInfo) {
+        topicList.removeAllViews()
+        for (t in si.topics) {
+            val r = row(8).apply { setPadding(dp(6), dp(6), dp(6), dp(6)) }
+            val names = col()
+            names.addView(tv(t.name, 13f, TX, bold = true, mono = true).apply { maxLines = 1 })
+            names.addView(tv(t.type, 12f, MUTED, mono = true).apply { maxLines = 1 })
+            r.addView(names, lp(0, WRAP, 1f))
+            val pubs = t.pubs.count { it != Ros.CALLER }
+            r.addView(tv("$pubs / ${t.subs.size}", 12f, Color.parseColor("#C9CED6"), mono = true), lp(dp(70), WRAP))
+            if (pubs > 0) r.addView(btn("Grab", BTN, TX, 12f) { grab(t) }, lp(dp(84), dp(40)))
+            else r.addView(View(this), lp(dp(84), dp(40)))
+            topicList.addView(r, lp(MATCH, WRAP))
+            topicList.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)))
+        }
+    }
+
+    private fun grab(t: TopicInfo) {
+        val r = ros ?: return
+        inspected = t
+        inspName.text = t.name
+        inspMeta.text = "${t.type} · from ${t.pubs.firstOrNull { it != Ros.CALLER } ?: "?"}"
+        inspValue.text = "waiting for a message…"
+        inspHex.text = ""
+        inspImage.visibility = View.GONE
+        pool.execute {
+            try {
+                val (d, type) = r.subscribe(t).use { s -> s.next() to s.type }
+                val res = Decode.describe(type, d)
+                val bmp = res.jpeg?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                ui.post {
+                    if (inspected != t) return@post
+                    inspValue.text = res.value
+                    inspHex.text = "${d.size} bytes\n${res.hex}"
+                    if (bmp != null) { inspImage.setImageBitmap(bmp); inspImage.visibility = View.VISIBLE }
+                }
+            } catch (e: Exception) {
+                ui.post { if (inspected == t) inspValue.text = "No message: ${e.message}" }
+            }
+        }
+    }
+
+    private fun copyReport() {
+        val si = info
+        val sb = StringBuilder("Scout Control diagnostics ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())}\n")
+        sb.append("Robot: ${prefs.getString("ip", "")}\nPorts: ")
+        sb.append(ports.mapIndexed { i, (p, n) -> "$p $n=${portState[i]}" }.joinToString(", ")).append('\n')
+        if (si == null) sb.append("ROS master: not connected\n") else {
+            sb.append("Nodes: ${si.nodes.joinToString(", ")}\n\nTopics (pub/sub):\n")
+            si.topics.forEach { sb.append("${it.name}  [${it.type}]  ${it.pubs.size}/${it.subs.size}  pubs=${it.pubs} subs=${it.subs}\n") }
+            sb.append("\nServices:\n").append(si.services.joinToString("\n"))
+        }
+        if (inspected != null) sb.append("\n\nLast grab ${inspName.text}: ${inspValue.text}\n${inspHex.text}")
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Scout report", sb.toString()))
+        toast("Report copied: paste it into the chat")
+    }
+
+    private fun scan() {
+        val me = NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }?.hostAddress
+        if (me == null) { toast("Not on a Wi-Fi network"); return }
+        val prefix = me.substringBeforeLast('.')
+        diagStatus.text = "Scanning $prefix.1–254 for a ROS master…"
+        pool.execute {
+            val scanPool = Executors.newFixedThreadPool(48)
+            val futures = (1..254).map { n ->
+                val ip = "$prefix.$n"
+                scanPool.submit<String?> { if (ip != me && Ros.portOpen(ip, Ros.MASTER_PORT, 500)) ip else null }
+            }
+            val found = futures.mapNotNull { try { it.get() } catch (_: Exception) { null } }
+            scanPool.shutdown()
+            ui.post {
+                if (found.isEmpty()) diagStatus.text = "No robot found on $prefix.x. Is the Scout awake and on this Wi-Fi?"
+                else {
+                    ipEdit.setText(found.first())
+                    diagStatus.text = "Found: ${found.joinToString(", ")}. Tap Run test."
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ drive
+    private fun setStatus(ok: Boolean, text: String) {
+        statusChip.text = text
+        statusChip.background = rounded(if (ok) OK_BG else BAD_BG, 99)
+        statusChip.setTextColor(if (ok) OK else BAD)
+    }
+
+    private fun onJoystick(x: Float, y: Float) {
+        val s = speeds[speedIdx]
+        val lin = y * s
+        val ang = -x * s * 4
+        pub?.drive(lin, ang)
+        telLin.text = String.format(Locale.US, "%.2f", lin)
+        telTurn.text = String.format(Locale.US, "%.2f", ang)
+        if (pub?.subscribers?.isEmpty() != false) telSafety.apply { text = "robot not listening"; setTextColor(BAD) }
+        else telSafety.apply { text = "Dead-man 0.4 s"; setTextColor(OK) }
+    }
+
+    private fun onJoystickRelease() {
+        pub?.stop()
+        telLin.text = "0.00"
+        telTurn.text = "0.00"
+    }
+
+    private fun savePhoto() {
+        val j = lastJpeg ?: run { toast("No camera picture yet"); return }
+        try {
+            val dir = getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: filesDir
+            val f = File(dir, "scout_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg")
+            f.writeBytes(j)
+            toast("Saved ${f.name}")
+        } catch (e: Exception) {
+            toast("Save failed: ${e.message}")
+        }
+    }
+
+    private fun startLoops() {
+        val r = ros ?: return
+        if (!isResumedNow) return
+        val g = generation.incrementAndGet()
+        pool.execute { pingLoop(r, g) }
+        pool.execute { cameraLoop(r, g) }
+        pool.execute { batteryLoop(r, g) }
+    }
+
+    private fun pingLoop(r: Ros, g: Int) {
+        while (alive(g)) {
+            try {
+                val ms = r.ping()
+                ui.post { latencyChip.text = "$ms ms"; setStatus(true, "Connected · local, no cloud") }
+            } catch (e: Exception) {
+                ui.post { latencyChip.text = "– ms"; setStatus(false, "Connection lost") }
+            }
+            try { Thread.sleep(3000) } catch (_: InterruptedException) { return }
+        }
+    }
+
+    private fun cameraLoop(r: Ros, g: Int) {
+        val si = info ?: return
+        val t = si.topics.firstOrNull {
+            val s = (it.name + " " + it.type).lowercase(Locale.US)
+            (s.contains("jpg") || s.contains("jpeg") || s.contains("compressed")) && it.pubs.any { p -> p != Ros.CALLER }
+        }
+        if (t == null) {
+            ui.post { cameraLabel.text = "No JPEG camera topic found: copy a Diagnose report for me" }
+            return
+        }
+        var last = 0L
+        while (alive(g)) {
+            try {
+                r.subscribe(t).use { s ->
+                    ui.post { cameraLabel.text = "LIVE · ${t.name}" }
+                    while (alive(g)) {
+                        val d = s.next()
+                        val now = System.currentTimeMillis()
+                        if (now - last < 80) continue
+                        val j = Decode.findJpeg(d) ?: continue
+                        val bmp = BitmapFactory.decodeByteArray(j, 0, j.size) ?: continue
+                        last = now
+                        lastJpeg = j
+                        ui.post { cameraImage.setImageBitmap(bmp) }
+                    }
+                }
+            } catch (e: Exception) {
+                ui.post { cameraLabel.text = "Camera ${t.name}: ${e.message ?: "no frames"}, retrying" }
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { return }
+            }
+        }
+    }
+
+    private fun batteryLoop(r: Ros, g: Int) {
+        val si = info ?: return
+        val t = si.topics.firstOrNull {
+            it.name.lowercase(Locale.US).contains("batt") && it.pubs.any { p -> p != Ros.CALLER } &&
+                Decode.number(it.type, ByteArray(8)) != null
+        } ?: return
+        var last = 0L
+        while (alive(g)) {
+            try {
+                r.subscribe(t).use { s ->
+                    while (alive(g)) {
+                        val n = Decode.number(s.type, s.next()) ?: continue
+                        val now = System.currentTimeMillis()
+                        if (now - last < 1000) continue
+                        last = now
+                        val txt = if (n in 0.0..100.0) String.format(Locale.US, "%.0f %%", n) else String.format(Locale.US, "%.2f", n)
+                        ui.post { batteryChip.text = "Battery $txt" }
+                    }
+                }
+            } catch (_: Exception) {
+                try { Thread.sleep(3000) } catch (_: InterruptedException) { return }
+            }
+        }
+    }
+}
