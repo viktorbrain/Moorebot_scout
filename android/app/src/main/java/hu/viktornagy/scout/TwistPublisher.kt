@@ -139,6 +139,7 @@ class TwistPublisher(private val log: (String) -> Unit) {
         topic = twistTopic
     }
 
+    /** forward m/s, turn rad/s (+ left), side m/s. */
     fun drive(linear: Double, angular: Double, lateral: Double = 0.0) {
         synchronized(lock) {
             lin = linear
@@ -169,7 +170,8 @@ class TwistPublisher(private val log: (String) -> Unit) {
                     val moving = now < until
                     bb.clear()
                     bb.putInt(48)
-                    bb.putDouble(if (moving) lin else 0.0); bb.putDouble(if (moving) side else 0.0); bb.putDouble(0.0)
+                    // Scout convention: linear.y = forward, linear.x = sideways
+                    bb.putDouble(if (moving) side else 0.0); bb.putDouble(if (moving) lin else 0.0); bb.putDouble(0.0)
                     bb.putDouble(0.0); bb.putDouble(0.0); bb.putDouble(if (moving) ang else 0.0)
                     val pkt = bb.array()
                     val dead = ArrayList<Pair<Socket, String>>()

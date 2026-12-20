@@ -8,8 +8,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -25,22 +27,31 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import hu.viktornagy.scout.vision.Detection
+import hu.viktornagy.scout.vision.DetectionOverlay
+import hu.viktornagy.scout.vision.MotionModule
+import hu.viktornagy.scout.vision.RobotControl
+import hu.viktornagy.scout.vision.VisionHub
+import hu.viktornagy.scout.vision.VisionModule
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 class MainActivity : Activity() {
     // Palette (same as the design canvas)
@@ -59,10 +70,19 @@ class MainActivity : Activity() {
     private val BAD = Color.parseColor("#FF8A8A")
     private val BAD_BG = Color.parseColor("#3A1A1C")
     private val STOP = Color.parseColor("#E5484D")
+    private val AMBER_BG = Color.parseColor("#2A2410")
 
     private val ports = listOf(22 to "SSH", 11311 to "ROS master", 9090 to "rosbridge", 80 to "HTTP", 8080 to "HTTP alt", 554 to "RTSP video")
     private val speeds = doubleArrayOf(0.08, 0.15, 0.30)
     private val speedNames = listOf("Slow", "Normal", "Fast")
+
+    /** Subscribing to these makes the robot do something (Scout "DataPublisher" topics). */
+    private val actionTopics = mapOf(
+        "/CoreNode/backing_up" to "starts docking",
+        "/MotorNode/disable" to "switches the motors off",
+        "/MotorNode/disable_adjust" to "turns off heading correction",
+        "/MotorNode/enable_fix_dir" to "changes the drive direction mode"
+    )
 
     private val ui = Handler(Looper.getMainLooper())
     private val pool = Executors.newCachedThreadPool()
@@ -74,15 +94,31 @@ class MainActivity : Activity() {
     @Volatile private var pub: TwistPublisher? = null
     @Volatile private var isResumedNow = false
     @Volatile private var lastJpeg: ByteArray? = null
+    @Volatile private var frameW = 0
+    @Volatile private var frameH = 0
     private var speedIdx = 1
-    private var yawTrim = 0.0   // rad/s added per 0.1 m/s of forward speed
-    private var sideTrim = 0.0  // m/s sideways added per 0.1 m/s of forward speed
-    private lateinit var yawTrimText: TextView
-    private lateinit var sideTrimText: TextView
-    private lateinit var ssidEdit: EditText
-    private lateinit var wifiPassEdit: EditText
     private var inspected: TopicInfo? = null
     private var portState = ports.map { "?" }.toMutableList()
+
+    // wheel fault compensation
+    private var yawTrim = 0.0   // rad/s added per 0.1 m/s of forward speed (+ = left)
+    private var sideTrim = 0.0  // m/s sideways added per 0.1 m/s of forward speed
+    private var assist = false  // gyro heading hold
+    private var gyroSign = 0f   // +1/-1 once learned, 0 = unknown
+    @Volatile private var gyroZ = 0.0
+    @Volatile private var yawRaw = 0.0
+    private var holdActive = false
+    private var holdTarget = 0.0
+    private var calibAcc = 0.0
+    private var calibN = 0
+
+    // vision
+    private val vision = VisionHub()
+
+    // layout mode
+    private val phone by lazy { resources.configuration.smallestScreenWidthDp < 600 }
+    private val landscape by lazy { resources.configuration.screenWidthDp > resources.configuration.screenHeightDp }
+    private val compact by lazy { phone && landscape }
 
     // Views
     private lateinit var driveView: View
@@ -93,18 +129,22 @@ class MainActivity : Activity() {
     private lateinit var statusChip: TextView
     private lateinit var batteryChip: TextView
     private lateinit var latencyChip: TextView
+    private lateinit var activityChip: TextView
     private lateinit var cameraImage: ImageView
     private lateinit var cameraLabel: TextView
-    private lateinit var telLin: TextView
-    private lateinit var telTurn: TextView
-    private lateinit var telOut: TextView
-    private lateinit var telSafety: TextView
+    private lateinit var overlay: DetectionOverlay
+    private val visionButtons = HashMap<String, Button>()
+    private var telLin: TextView? = null
+    private var telTurn: TextView? = null
+    private var telOut: TextView? = null
+    private var telSafety: TextView? = null
     private lateinit var joystick: Joystick
+    private val speedButtons = ArrayList<Button>()
     private lateinit var nightBtn: Button
     private lateinit var dockBtn: Button
+    private lateinit var wheelBtn: Button
     private var nightOn = false
     @Volatile private var dockSub: Subscription? = null
-    private val speedButtons = ArrayList<Button>()
     private lateinit var ipEdit: EditText
     private lateinit var diagStatus: TextView
     private val portCells = ArrayList<TextView>()
@@ -115,6 +155,20 @@ class MainActivity : Activity() {
     private lateinit var inspValue: TextView
     private lateinit var inspImage: ImageView
     private lateinit var inspHex: TextView
+    private lateinit var ssidEdit: EditText
+    private lateinit var wifiPassEdit: EditText
+    private var diagScroll: ScrollView? = null
+    private var inspPanel: View? = null
+
+    /** What AI behaviours drive through. Applies the wheel-fault compensation. */
+    val robotControl = object : RobotControl {
+        override fun drive(forward: Double, turn: Double, side: Double) {
+            val (f, t, s) = compensate(forward, turn, side, userTurning = abs(turn) > 0.05)
+            pub?.drive(f, t, s)
+        }
+        override fun stop() { pub?.stop() }
+        override fun isConnected() = ros != null
+    }
 
     // ------------------------------------------------------------------ lifecycle
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -122,14 +176,17 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences("scout", Context.MODE_PRIVATE)
         yawTrim = prefs.getFloat("yawTrim", 0f).toDouble()
         sideTrim = prefs.getFloat("sideTrim", 0f).toDouble()
+        assist = prefs.getBoolean("assist", false)
+        gyroSign = prefs.getFloat("gyroSign", 0f)
+        requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
         window.navigationBarColor = BG
-        requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        setupVision()
         setContentView(buildRoot())
         pool.execute {
             try {
-                pub = TwistPublisher { msg -> ui.post { telOut.text = msg } }
+                pub = TwistPublisher { msg -> ui.post { telOut?.text = msg } }
             } catch (e: Exception) {
                 ui.post { toast("Drive publisher failed: ${e.message}") }
             }
@@ -163,6 +220,21 @@ class MainActivity : Activity() {
         val p = pub
         pool.execute { p?.shutdown() }
         pool.shutdown()
+        vision.shutdown()
+    }
+
+    // ------------------------------------------------------------------ vision setup
+    private fun setupVision() {
+        // The robot's own on-board detector (/CoreNode/obj): results arrive via objLoop.
+        vision.register(object : VisionModule {
+            override val id = "robot_ai"
+            override val title = "Robot AI"
+            override fun process(frame: Bitmap, timestampMs: Long): List<Detection> = emptyList()
+        })
+        // Example tablet-side module. Add TFLite / ML Kit modules here.
+        vision.register(MotionModule())
+        vision.addListener { dets -> ui.post { if (::overlay.isInitialized) overlay.show(dets, frameW, frameH) } }
+        // Future AI behaviours: vision.addListener { dets -> ...; robotControl.drive(...) }
     }
 
     // ------------------------------------------------------------------ helpers
@@ -190,11 +262,11 @@ class MainActivity : Activity() {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         background = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), rounded(bg, 12), null)
         stateListAnimator = null
-        minHeight = dp(44)
+        minHeight = dp(40)
+        minimumHeight = dp(40)
         minWidth = 0
         minimumWidth = 0
-        minimumHeight = dp(44)
-        setPadding(dp(14), 0, dp(14), 0)
+        setPadding(dp(10), 0, dp(10), 0)
         setOnClickListener { onClick() }
     }
 
@@ -215,19 +287,19 @@ class MainActivity : Activity() {
 
     private fun chip(text: String, bg: Int = CHIP, fg: Int = TX) = tv(text, 13f, fg, bold = true).apply {
         background = rounded(bg, 99)
-        setPadding(dp(14), dp(7), dp(14), dp(7))
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+        maxLines = 1
     }
+
+    private fun divider() = View(this).apply { setBackgroundColor(LINE) }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     private fun alive(g: Int) = isResumedNow && generation.get() == g
 
-    // ------------------------------------------------------------------ layout
-    /** Phones (smallest width < 600 dp) get a portrait, single-column layout. */
-    private val phone by lazy { resources.configuration.smallestScreenWidthDp < 600 }
-    private var diagScroll: ScrollView? = null
-    private var inspPanel: View? = null
+    private fun f2(v: Double) = String.format(Locale.US, "%.2f", v)
 
+    // ------------------------------------------------------------------ layout
     private fun buildRoot(): View {
         val content = FrameLayout(this)
         driveView = buildDrive()
@@ -235,10 +307,10 @@ class MainActivity : Activity() {
         content.addView(driveView, FrameLayout.LayoutParams(MATCH, MATCH))
         content.addView(diagView, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        if (phone) {
+        if (!landscape) {
             val root = col().apply { setBackgroundColor(BG) }
             root.addView(content, lp(MATCH, 0, 1f))
-            root.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)))
+            root.addView(divider(), lp(MATCH, dp(1)))
             val bar = row(8).apply {
                 setBackgroundColor(RAIL)
                 setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -251,22 +323,23 @@ class MainActivity : Activity() {
             return root
         }
 
+        val railW = if (compact) 76 else 92
         val root = row().apply { setBackgroundColor(BG); gravity = Gravity.NO_GRAVITY }
         val rail = col(8).apply {
             setBackgroundColor(RAIL)
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(20), 0, dp(20))
+            setPadding(0, dp(if (compact) 10 else 20), 0, dp(10))
         }
         rail.addView(tv("S", 18f, RAIL, bold = true).apply {
             gravity = Gravity.CENTER
             background = rounded(ACCENT, 12)
-        }, lp(dp(44), dp(44)).apply { bottomMargin = dp(18) })
-        navDrive = btn("Drive", RAIL, MUTED, 13f) { showDrive(true) }
-        navDiag = btn("Diagnose", RAIL, MUTED, 13f) { showDrive(false) }
-        rail.addView(navDrive, lp(dp(76), dp(64)))
-        rail.addView(navDiag, lp(dp(76), dp(64)))
-        root.addView(rail, lp(dp(92), MATCH))
-        root.addView(View(this).apply { setBackgroundColor(LINE) }, lp(dp(1), MATCH))
+        }, lp(dp(40), dp(40)).apply { bottomMargin = dp(if (compact) 6 else 18) })
+        navDrive = btn("Drive", RAIL, MUTED, 12f) { showDrive(true) }
+        navDiag = btn("Diagnose", RAIL, MUTED, 12f) { showDrive(false) }
+        rail.addView(navDrive, lp(dp(railW - 12), dp(56)))
+        rail.addView(navDiag, lp(dp(railW - 12), dp(56)))
+        root.addView(rail, lp(dp(railW), MATCH))
+        root.addView(divider(), lp(dp(1), MATCH))
         root.addView(content, lp(0, MATCH, 1f))
         return root
     }
@@ -281,35 +354,7 @@ class MainActivity : Activity() {
         if (!drive && ::joystick.isInitialized) joystick.release()
     }
 
-    private fun buildDrive(): View {
-        val pad = if (phone) 14 else 22
-        val v = col(if (phone) 12 else 14).apply { setPadding(dp(pad), dp(if (phone) 12 else 18), dp(pad), dp(if (phone) 14 else 20)) }
-
-        // header
-        val header = row(12)
-        val titles = col()
-        titles.addView(tv("Scout", 20f, bold = true))
-        ipLabel = tv("not connected", 12f, MUTED, mono = true)
-        titles.addView(ipLabel)
-        header.addView(titles, lp(0, WRAP, 1f))
-        statusChip = chip("Not connected", BAD_BG, BAD)
-        batteryChip = chip("Battery –")
-        latencyChip = chip("– ms").apply { typeface = Typeface.MONOSPACE }
-        if (phone) {
-            header.addView(latencyChip)
-            v.addView(header, lp(MATCH, WRAP))
-            val chips = row(8)
-            chips.addView(statusChip)
-            chips.addView(batteryChip)
-            v.addView(chips, lp(MATCH, WRAP))
-        } else {
-            header.addView(statusChip)
-            header.addView(batteryChip)
-            header.addView(latencyChip)
-            v.addView(header, lp(MATCH, WRAP))
-        }
-
-        // camera
+    private fun buildCamera(): FrameLayout {
         val cam = FrameLayout(this).apply {
             background = rounded(Color.parseColor("#07090B"), 18, LINE)
             clipToOutline = true
@@ -319,105 +364,162 @@ class MainActivity : Activity() {
             contentDescription = "Robot camera"
         }
         cam.addView(cameraImage, FrameLayout.LayoutParams(MATCH, MATCH))
+        overlay = DetectionOverlay(this)
+        cam.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH))
         cameraLabel = tv("Camera: connecting…", 12f, Color.parseColor("#C9CED6"), mono = true).apply {
             background = rounded(Color.parseColor("#B3000000"), 8)
             setPadding(dp(10), dp(5), dp(10), dp(5))
+            maxLines = 2
         }
-        cam.addView(cameraLabel, FrameLayout.LayoutParams(WRAP, WRAP).apply { setMargins(dp(12), dp(12), dp(12), 0) })
+        cam.addView(cameraLabel, FrameLayout.LayoutParams(WRAP, WRAP).apply { setMargins(dp(10), dp(10), dp(10), 0) })
+        val vrow = row(6)
+        visionButtons.clear()
+        for (m in vision.all()) {
+            val b = btn(m.title, Color.parseColor("#B3000000"), TX, 12f) { toggleVision(m.id) }
+            visionButtons[m.id] = b
+            vrow.addView(b, lp(WRAP, dp(36)))
+        }
+        paintVision()
+        cam.addView(vrow, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(10), 0, 0, dp(10)) })
+        return cam
+    }
 
-        // telemetry: one row on tablets, 2 x 2 on phones
-        val teleRows = if (phone) listOf(row(8), row(8)) else listOf(row(10))
-        var cellIdx = 0
-        fun cell(label: String, value: String): TextView {
+    private fun buildDrive(): View {
+        val pad = if (phone) 12 else 22
+        val v = col(if (compact) 8 else 12).apply { setPadding(dp(pad), dp(if (phone) 10 else 18), dp(pad), dp(if (phone) 10 else 20)) }
+
+        // header: title + chips (scroll sideways if the screen is narrow)
+        statusChip = chip("Not connected", BAD_BG, BAD)
+        batteryChip = chip("Battery –")
+        latencyChip = chip("– ms").apply { typeface = Typeface.MONOSPACE }
+        activityChip = chip("", AMBER_BG, ACCENT).apply { visibility = View.GONE }
+        val header = row(10)
+        val titles = col()
+        titles.addView(tv("Scout", if (compact) 16f else 20f, bold = true))
+        ipLabel = tv("not connected", 11f, MUTED, mono = true)
+        titles.addView(ipLabel)
+        header.addView(titles)
+        val chips = row(8)
+        chips.addView(activityChip)
+        chips.addView(statusChip)
+        chips.addView(batteryChip)
+        chips.addView(latencyChip)
+        header.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chips) }, lp(0, WRAP, 1f))
+        v.addView(header, lp(MATCH, WRAP))
+
+        val cam = buildCamera()
+
+        // telemetry
+        fun cell(parent: LinearLayout, label: String, value: String): TextView {
             val c = col(2).apply {
                 background = rounded(PANEL, 14, LINE)
                 setPadding(dp(12), dp(8), dp(12), dp(8))
             }
             c.addView(tv(label, 11f, MUTED, bold = true))
-            val t = tv(value, if (phone) 15f else 17f, bold = true, mono = true).apply { maxLines = 1 }
+            val t = tv(value, if (phone) 14f else 17f, bold = true, mono = true).apply { maxLines = 1 }
             c.addView(t)
-            teleRows[if (phone) cellIdx / 2 else 0].addView(c, lp(0, WRAP, 1f))
-            cellIdx++
+            parent.addView(c, lp(0, WRAP, 1f))
             return t
         }
-        telLin = cell("LINEAR m/s", "0.00")
-        telTurn = cell("TURN rad/s", "0.00")
-        telOut = cell("OUTPUT", "–")
-        telSafety = cell("SAFETY", "Dead-man 0.4 s").apply { setTextColor(OK) }
+        val teleA = row(8)
+        val teleB = if (phone && !landscape) row(8) else teleA
+        telLin = cell(teleA, "FORWARD m/s", "0.00")
+        telTurn = cell(teleA, "TURN rad/s", "0.00")
+        telOut = cell(teleB, "OUTPUT", "–")
+        telSafety = cell(teleB, "SAFETY", "Dead-man 0.4 s").apply { setTextColor(OK) }
 
-        // controls
-        val card = col(12).apply {
+        // joystick card
+        val card = col(if (compact) 8 else 12).apply {
             background = rounded(PANEL, 18, LINE)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             gravity = Gravity.CENTER_HORIZONTAL
         }
-        val lab = row()
-        lab.addView(tv("DRIVE", 12f, MUTED, bold = true), lp(0, WRAP, 1f))
-        lab.addView(tv("hold to move", 12f, TX, mono = true))
-        card.addView(lab, lp(MATCH, WRAP))
+        if (!compact) {
+            val lab = row()
+            lab.addView(tv("DRIVE", 12f, MUTED, bold = true), lp(0, WRAP, 1f))
+            lab.addView(tv("hold to move", 12f, TX, mono = true))
+            card.addView(lab, lp(MATCH, WRAP))
+        }
         joystick = Joystick(this, { x, y -> onJoystick(x, y) }, { onJoystickRelease() })
-        val js = if (phone) minOf(260, resources.configuration.screenWidthDp - 80) else 200
+        val js = when {
+            compact -> minOf(170, resources.configuration.screenHeightDp - 150)
+            phone -> minOf(250, resources.configuration.screenWidthDp - 90)
+            else -> 200
+        }
         card.addView(joystick, lp(dp(js), dp(js)))
-        val seg = row(6).apply {
+        val seg = row(4).apply {
             background = rounded(BG, 12)
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
+        speedButtons.clear()
         speedNames.forEachIndexed { i, n ->
-            val b = btn(n, BG, TX) { speedIdx = i; paintSpeeds() }
+            val b = btn(n, BG, TX, 13f) { speedIdx = i; paintSpeeds() }
             speedButtons.add(b)
-            seg.addView(b, lp(0, dp(44), 1f))
+            seg.addView(b, lp(0, dp(40), 1f))
         }
         paintSpeeds()
         card.addView(seg, lp(MATCH, WRAP))
 
         val photoBtn = btn("Photo", PANEL, TX) { savePhoto() }
-        val recordBtn = btn("Record", PANEL, MUTED) { toast("Recording comes with the video stage") }
         nightBtn = btn("Night IR", PANEL, TX) { toggleNight() }
         dockBtn = btn("Dock", PANEL, TX) { toggleDock() }
-        val stopBtn = btn("STOP", STOP, Color.WHITE, 22f) {
-            joystick.release()
-            pub?.stop()
-            cancelDock()
-            toast("Stopped")
+        wheelBtn = btn("Wheel fix", PANEL, TX) { showWheelDialog() }
+        paintWheelBtn()
+        val stopBtn = btn("STOP", STOP, Color.WHITE, 20f) { stopAll() }
+
+        when {
+            compact -> {
+                // phone landscape: camera + actions on the left, joystick on the right
+                val body = row(10).apply { gravity = Gravity.NO_GRAVITY }
+                val left = col(8)
+                left.addView(cam, lp(MATCH, 0, 1f))
+                val actions = row(6)
+                listOf(photoBtn, nightBtn, dockBtn, wheelBtn).forEach { actions.addView(it, lp(0, dp(46), 1f)) }
+                actions.addView(stopBtn, lp(0, dp(46), 1.3f))
+                left.addView(actions, lp(MATCH, WRAP))
+                body.addView(left, lp(0, MATCH, 1f))
+                body.addView(ScrollView(this).apply { isFillViewport = true; addView(card) }, lp(dp(js + 40), MATCH))
+                v.addView(body, lp(MATCH, 0, 1f))
+                return v
+            }
+            phone -> {
+                // phone portrait: one scrolling column
+                val camH = ((resources.configuration.screenWidthDp - 2 * pad) * 9) / 16
+                v.addView(cam, lp(MATCH, dp(camH)))
+                v.addView(teleA, lp(MATCH, WRAP))
+                v.addView(teleB, lp(MATCH, WRAP))
+                v.addView(card, lp(MATCH, WRAP))
+                val actions = row(8)
+                listOf(photoBtn, nightBtn, dockBtn, wheelBtn).forEach { actions.addView(it, lp(0, dp(50), 1f)) }
+                v.addView(actions, lp(MATCH, WRAP))
+                v.addView(stopBtn, lp(MATCH, dp(64)))
+                return ScrollView(this).apply { isFillViewport = true; addView(v) }
+            }
+            else -> {
+                val body = row(16).apply { gravity = Gravity.NO_GRAVITY }
+                val left = col(12)
+                left.addView(cam, lp(MATCH, 0, 1f))
+                left.addView(teleA, lp(MATCH, WRAP))
+                body.addView(left, lp(0, MATCH, 1f))
+                val right = col(12)
+                right.addView(card, lp(MATCH, WRAP))
+                val g1 = row(10)
+                g1.addView(photoBtn, lp(0, dp(56), 1f))
+                g1.addView(wheelBtn, lp(0, dp(56), 1f))
+                right.addView(g1, lp(MATCH, WRAP))
+                val g2 = row(10)
+                g2.addView(nightBtn, lp(0, dp(56), 1f))
+                g2.addView(dockBtn, lp(0, dp(56), 1f))
+                right.addView(g2, lp(MATCH, WRAP))
+                right.addView(View(this), lp(MATCH, 0, 1f))
+                right.addView(stopBtn, lp(MATCH, dp(76)))
+                val rs = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false }
+                rs.addView(right, FrameLayout.LayoutParams(MATCH, WRAP))
+                body.addView(rs, lp(dp(300), MATCH))
+                v.addView(body, lp(MATCH, 0, 1f))
+                return v
+            }
         }
-
-        if (phone) {
-            // one scrolling column: camera, telemetry, joystick, actions, STOP
-            val camH = ((resources.configuration.screenWidthDp - 2 * pad) * 9) / 16
-            v.addView(cam, lp(MATCH, dp(camH)))
-            teleRows.forEach { v.addView(it, lp(MATCH, WRAP)) }
-            v.addView(card, lp(MATCH, WRAP))
-            val actions = row(8)
-            listOf(photoBtn, nightBtn, dockBtn, recordBtn).forEach { actions.addView(it, lp(0, dp(52), 1f)) }
-            v.addView(actions, lp(MATCH, WRAP))
-            v.addView(stopBtn, lp(MATCH, dp(68)))
-            return ScrollView(this).apply { isFillViewport = true; addView(v) }
-        }
-
-        val body = row(16).apply { gravity = Gravity.NO_GRAVITY }
-        val left = col(12)
-        left.addView(cam, lp(MATCH, 0, 1f))
-        left.addView(teleRows[0], lp(MATCH, WRAP))
-        body.addView(left, lp(0, MATCH, 1f))
-
-        val rightScroll = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false }
-        val right = col(12)
-        right.addView(card, lp(MATCH, WRAP))
-        val g1 = row(10)
-        g1.addView(photoBtn, lp(0, dp(60), 1f))
-        g1.addView(recordBtn, lp(0, dp(60), 1f))
-        right.addView(g1, lp(MATCH, WRAP))
-        val g2 = row(10)
-        g2.addView(nightBtn, lp(0, dp(60), 1f))
-        g2.addView(dockBtn, lp(0, dp(60), 1f))
-        right.addView(g2, lp(MATCH, WRAP))
-        right.addView(View(this), lp(MATCH, 0, 1f))
-        right.addView(stopBtn, lp(MATCH, dp(76)))
-        rightScroll.addView(right, FrameLayout.LayoutParams(MATCH, WRAP))
-        body.addView(rightScroll, lp(dp(300), MATCH))
-
-        v.addView(body, lp(MATCH, 0, 1f))
-        return v
     }
 
     private fun paintSpeeds() {
@@ -428,9 +530,29 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun paintVision() {
+        visionButtons.forEach { (id, b) ->
+            val on = vision.isEnabled(id)
+            b.background = rounded(if (on) ACCENT else Color.parseColor("#B3000000"), 10)
+            b.setTextColor(if (on) RAIL else TX)
+        }
+    }
+
+    private fun toggleVision(id: String) {
+        vision.setEnabled(id, !vision.isEnabled(id))
+        paintVision()
+    }
+
+    private fun paintWheelBtn() {
+        val active = assist || yawTrim != 0.0 || sideTrim != 0.0
+        wheelBtn.background = rounded(if (active) AMBER_BG else PANEL, 12)
+        wheelBtn.setTextColor(if (active) ACCENT else TX)
+    }
+
     private fun buildDiag(): View {
-        val pad = if (phone) 14 else 22
-        val v = col(12).apply { setPadding(dp(pad), dp(if (phone) 12 else 18), dp(pad), dp(if (phone) 14 else 20)) }
+        val wide = !phone
+        val pad = if (phone) 12 else 22
+        val v = col(12).apply { setPadding(dp(pad), dp(if (phone) 10 else 18), dp(pad), dp(if (phone) 14 else 20)) }
 
         val titles = col()
         titles.addView(tv("Diagnostics", 20f, bold = true))
@@ -452,14 +574,7 @@ class MainActivity : Activity() {
             val ip = ipEdit.text.toString().trim()
             if (ip.isEmpty()) toast("Enter the robot IP or tap Scan network") else runTest(ip, quiet = false)
         }
-        if (phone) {
-            v.addView(titles, lp(MATCH, WRAP))
-            val r1 = row(8)
-            r1.addView(ipEdit, lp(0, dp(48), 1f))
-            r1.addView(runBtn, lp(WRAP, dp(48)))
-            v.addView(r1, lp(MATCH, WRAP))
-            v.addView(scanBtn, lp(MATCH, dp(48)))
-        } else {
+        if (wide) {
             val header = row(12)
             header.addView(titles, lp(0, WRAP, 1f))
             header.addView(tv("Robot IP", 13f, MUTED))
@@ -467,20 +582,28 @@ class MainActivity : Activity() {
             header.addView(scanBtn, lp(WRAP, dp(44)))
             header.addView(runBtn, lp(WRAP, dp(44)))
             v.addView(header, lp(MATCH, WRAP))
+        } else {
+            v.addView(titles, lp(MATCH, WRAP))
+            val r1 = row(8)
+            r1.addView(ipEdit, lp(0, dp(48), 1f))
+            r1.addView(runBtn, lp(WRAP, dp(48)))
+            r1.addView(scanBtn, lp(WRAP, dp(48)))
+            v.addView(r1, lp(MATCH, WRAP))
         }
 
         diagStatus = tv("Enter the robot's IP (see your router's device list) or tap Scan network.", 13f, MUTED)
         v.addView(diagStatus, lp(MATCH, WRAP))
 
-        // ports: 6 in a row on tablets, 3 x 2 on phones
-        val prows = if (phone) listOf(row(8), row(8)) else listOf(row(10))
+        val perRow = if (phone && !landscape) 3 else 6
+        val prows = (0 until ports.size / perRow).map { row(8) }
+        portCells.clear()
         ports.forEachIndexed { i, (p, n) ->
             val c = tv("$p\n$n", if (phone) 12f else 13f, TX, mono = true).apply {
                 background = rounded(PANEL, 14, LINE)
                 setPadding(dp(10), dp(8), dp(10), dp(8))
             }
             portCells.add(c)
-            prows[if (phone) i / 3 else 0].addView(c, lp(0, WRAP, 1f))
+            prows[i / perRow].addView(c, lp(0, WRAP, 1f))
         }
         prows.forEach { v.addView(it, lp(MATCH, WRAP)) }
 
@@ -497,8 +620,8 @@ class MainActivity : Activity() {
         hdr.addView(View(this), lp(dp(if (phone) 72 else 84), 1))
         topics.addView(hdr, lp(MATCH, WRAP))
         topicList = col()
-        if (phone) topics.addView(topicList, lp(MATCH, WRAP))
-        else topics.addView(ScrollView(this).apply { addView(topicList) }, lp(MATCH, 0, 1f))
+        if (wide) topics.addView(ScrollView(this).apply { addView(topicList) }, lp(MATCH, 0, 1f))
+        else topics.addView(topicList, lp(MATCH, WRAP))
 
         // inspector
         val insp = col(10).apply {
@@ -513,7 +636,7 @@ class MainActivity : Activity() {
         insp.addView(inspMeta)
         val valueBox = col(4).apply { background = rounded(FIELD, 12); setPadding(dp(12), dp(12), dp(12), dp(12)) }
         valueBox.addView(tv("VALUE", 11f, MUTED, bold = true))
-        inspValue = tv("–", 20f, bold = true, mono = true)
+        inspValue = tv("–", 18f, bold = true, mono = true)
         valueBox.addView(inspValue)
         insp.addView(valueBox, lp(MATCH, WRAP))
         inspImage = ImageView(this).apply {
@@ -532,8 +655,7 @@ class MainActivity : Activity() {
         b.addView(btn("Copy report", BTN, TX) { copyReport() }, lp(0, dp(44), 1f))
         insp.addView(b, lp(MATCH, WRAP))
 
-        if (phone) {
-            // inspector first (Grab scrolls up to it), then topics, then tools
+        if (!wide) {
             v.addView(insp, lp(MATCH, WRAP))
             v.addView(topics, lp(MATCH, WRAP))
             val tools = col(10).apply {
@@ -555,29 +677,11 @@ class MainActivity : Activity() {
         return v
     }
 
-    // ------------------------------------------------------------------ tools: trim, wifi, self-test
+    // ------------------------------------------------------------------ tools: wifi, schedules, self-test
     private fun buildTools(p: LinearLayout) {
-        p.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)).apply { topMargin = dp(8) })
-        p.addView(tv("DRIVE TRIM  (weak or dead wheel)", 12f, MUTED, bold = true))
-        p.addView(tv("Drive forward slowly. If it curves, change Turn; if it drifts sideways, change Side. Applied in proportion to speed.", 12f, MUTED))
-        fun trimRow(label: String, get: () -> Double, set: (Double) -> Unit): TextView {
-            val r = row(8)
-            r.addView(tv(label, 14f), lp(0, WRAP, 1f))
-            val value = tv("", 14f, TX, bold = true, mono = true).apply { gravity = Gravity.CENTER }
-            r.addView(btn("−", BTN, TX, 18f) { set(Math.round((get() - 0.05) * 100) / 100.0); paintTrim() }, lp(dp(48), dp(44)))
-            r.addView(value, lp(dp(64), WRAP))
-            r.addView(btn("+", BTN, TX, 18f) { set(Math.round((get() + 0.05) * 100) / 100.0); paintTrim() }, lp(dp(48), dp(44)))
-            p.addView(r, lp(MATCH, WRAP))
-            return value
-        }
-        yawTrimText = trimRow("Turn (left +)", { yawTrim }, { yawTrim = it })
-        sideTrimText = trimRow("Side (left +)", { sideTrim }, { sideTrim = it })
-        p.addView(btn("Reset trim", BTN, TX) { yawTrim = 0.0; sideTrim = 0.0; paintTrim() }, lp(MATCH, dp(44)))
-        paintTrim()
-
-        p.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
         p.addView(tv("HOME WI-FI", 12f, MUTED, bold = true))
-        p.addView(tv("Moves the robot from its own hotspot onto your home network. Afterwards connect the tablet to home Wi-Fi and tap Scan network.", 12f, MUTED))
+        p.addView(tv("Moves the robot from its own hotspot onto your home network. Afterwards connect this device to home Wi-Fi and tap Scan network.", 12f, MUTED))
         fun field(hint: String, password: Boolean) = EditText(this).apply {
             this.hint = hint
             setHintTextColor(MUTED)
@@ -597,15 +701,14 @@ class MainActivity : Activity() {
         p.addView(wifiPassEdit, lp(MATCH, dp(44)))
         p.addView(btn("Join home Wi-Fi", ACCENT, RAIL) { joinWifi() }, lp(MATCH, dp(44)))
 
-        p.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(tv("AUTOMATIC DRIVING", 12f, MUTED, bold = true))
+        p.addView(tv("The robot drives by itself for scheduled patrols (set up earlier in the Moorebot app) and when the battery is low (returns to the charger).", 12f, MUTED))
+        p.addView(btn("Show scheduled patrols", BTN, TX) { showSchedules() }, lp(MATCH, dp(44)))
+
+        p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
         p.addView(tv("SELF-TEST", 12f, MUTED, bold = true))
         p.addView(btn("Run motor self-test", BTN, TX) { selfTest() }, lp(MATCH, dp(44)))
-    }
-
-    private fun paintTrim() {
-        prefs.edit().putFloat("yawTrim", yawTrim.toFloat()).putFloat("sideTrim", sideTrim.toFloat()).apply()
-        yawTrimText.text = String.format(Locale.US, "%+.2f", yawTrim)
-        sideTrimText.text = String.format(Locale.US, "%+.2f", sideTrim)
     }
 
     private fun listWifi() {
@@ -642,13 +745,81 @@ class MainActivity : Activity() {
                         // switch_wifi_ssidkey: int8 mode (1 = station), string ssid, string key
                         val body = byteArrayOf(1) + Decode.rosString(ssid) + Decode.rosString(key)
                         r.callService("/WiFiNode/switch_wifi_ssidkey", body)
-                        ui.post { diagStatus.text = "Robot is joining $ssid. Connect the tablet to $ssid, wait ~1 min, then tap Scan network." }
+                        ui.post { diagStatus.text = "Robot is joining $ssid. Connect this device to $ssid, wait ~1 min, then tap Scan network." }
                     } catch (e: Exception) {
-                        // the hotspot often drops before the reply arrives
-                        ui.post { diagStatus.text = "Sent to the robot (${e.message}). Connect the tablet to $ssid, wait ~1 min, then tap Scan network." }
+                        ui.post { diagStatus.text = "Sent to the robot (${e.message}). Connect this device to $ssid, wait ~1 min, then tap Scan network." }
                     }
                 }
             }.show()
+    }
+
+    private data class Task(val id: Int, val name: String, val type: String, val days: List<Int>, val time: String, val active: Boolean)
+
+    /** sched_list response: task[] (see roller_eye/msg/task.msg) */
+    private fun parseTasks(d: ByteArray): List<Task> {
+        val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
+        fun str(): String { val n = bb.int; val s = String(d, bb.position(), n, Charsets.UTF_8); bb.position(bb.position() + n); return s }
+        val n = bb.int
+        val out = ArrayList<Task>()
+        repeat(n) {
+            val id = bb.int
+            val name = str()
+            val type = str()
+            bb.get() // repeateType
+            val nd = bb.int
+            val days = (0 until nd).map { bb.get().toInt() }
+            bb.int // year
+            bb.get(); bb.get() // month, day
+            val hh = bb.get().toInt(); val mm = bb.get().toInt(); bb.get()
+            bb.int // expire
+            str() // param
+            bb.get() // notice
+            val active = bb.get().toInt() != 0
+            out.add(Task(id, name, type, days, String.format(Locale.US, "%02d:%02d", hh, mm), active))
+        }
+        return out
+    }
+
+    private fun showSchedules() {
+        val r = ros ?: run { toast("Run test first"); return }
+        pool.execute {
+            try {
+                val req = Decode.int32(0) + Decode.int32(100) + Decode.rosString("patrol")
+                val tasks = parseTasks(r.callService("/SchedNode/sched_list", req))
+                ui.post {
+                    if (tasks.isEmpty()) {
+                        AlertDialog.Builder(this).setTitle("Scheduled patrols").setMessage("None. The robot has no timed patrols.")
+                            .setPositiveButton("OK", null).show()
+                        return@post
+                    }
+                    val lines = tasks.joinToString("\n") {
+                        "• ${it.name.ifBlank { "Patrol ${it.id}" }} at ${it.time}${if (it.days.isNotEmpty()) " on days ${it.days.joinToString(",")}" else ""}${if (it.active) "" else " (off)"}"
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle("Scheduled patrols (${tasks.size})")
+                        .setMessage(lines)
+                        .setNegativeButton("Keep", null)
+                        .setPositiveButton("Delete all") { _, _ -> deleteSchedules(r, tasks.map { it.id }) }
+                        .show()
+                }
+            } catch (e: Exception) {
+                ui.post { toast("Could not read schedules: ${e.message}") }
+            }
+        }
+    }
+
+    private fun deleteSchedules(r: Ros, ids: List<Int>) {
+        pool.execute {
+            try {
+                val bb = ByteBuffer.allocate(4 + 4 * ids.size).order(ByteOrder.LITTLE_ENDIAN)
+                bb.putInt(ids.size)
+                ids.forEach { bb.putInt(it) }
+                r.callService("/SchedNode/sched_delete", bb.array())
+                ui.post { toast("Deleted ${ids.size} scheduled patrol(s)") }
+            } catch (e: Exception) {
+                ui.post { toast("Delete failed: ${e.message}") }
+            }
+        }
     }
 
     private fun selfTest() {
@@ -691,7 +862,7 @@ class MainActivity : Activity() {
     private fun runTest(ip: String, quiet: Boolean) {
         prefs.edit().putString("ip", ip).apply()
         ipEdit.setText(ip)
-        ipLabel.text = "$ip · ROS master :${Ros.MASTER_PORT}"
+        ipLabel.text = "$ip · ROS :${Ros.MASTER_PORT}"
         diagStatus.text = "Testing $ip …"
         portState = ports.map { "?" }.toMutableList()
         paintPorts()
@@ -720,14 +891,14 @@ class MainActivity : Activity() {
                     diagStatus.text = "Connected to $ip. Tap Grab on any topic to see what it sends."
                     masterLine.text = "ROS MASTER  ·  connected  ·  ${si.nodes.size} nodes · ${si.topics.size} topics · ${si.services.size} services"
                     fillTopics(si)
-                    setStatus(true, "Connected · local, no cloud")
+                    setStatus(true, "Connected · local")
                 }
                 val tt = twistTopic(si)
                 try {
                     pub?.ensure(ip, tt)
-                    ui.post { telOut.text = tt }
+                    ui.post { telOut?.text = tt }
                 } catch (e: Exception) {
-                    ui.post { telOut.text = "drive error" ; toast("Drive setup failed: ${e.message}") }
+                    ui.post { telOut?.text = "drive error"; toast("Drive setup failed: ${e.message}") }
                 }
                 ui.post { startLoops() }
             } catch (e: Exception) {
@@ -747,32 +918,39 @@ class MainActivity : Activity() {
 
     private fun fillTopics(si: SystemInfo) {
         topicList.removeAllViews()
+        val pw = if (phone) 56 else 70
+        val bw = if (phone) 72 else 84
         for (t in si.topics) {
-            val r = row(8).apply { setPadding(dp(6), dp(6), dp(6), dp(6)) }
+            val r = row(8).apply { setPadding(dp(4), dp(6), dp(4), dp(6)) }
             val names = col()
             names.addView(tv(t.name, 13f, TX, bold = true, mono = true).apply { maxLines = 1 })
             names.addView(tv(t.type, 12f, MUTED, mono = true).apply { maxLines = 1 })
             r.addView(names, lp(0, WRAP, 1f))
             val pubs = t.pubs.count { it != Ros.CALLER }
-            val pw = if (phone) 56 else 70
-            val bw = if (phone) 72 else 84
             r.addView(tv("$pubs / ${t.subs.size}", 12f, Color.parseColor("#C9CED6"), mono = true), lp(dp(pw), WRAP))
-            if (pubs > 0) r.addView(btn("Grab", BTN, TX, 12f) { grab(t) }, lp(dp(bw), dp(40)))
-            else r.addView(View(this), lp(dp(bw), dp(40)))
+            val action = actionTopics[t.name]
+            when {
+                action != null -> r.addView(btn("Action", BG, MUTED, 12f) {
+                    toast("Grab is blocked: listening to this topic $action")
+                }, lp(dp(bw), dp(40)))
+                pubs > 0 -> r.addView(btn("Grab", BTN, TX, 12f) { grab(t) }, lp(dp(bw), dp(40)))
+                else -> r.addView(View(this), lp(dp(bw), dp(40)))
+            }
             topicList.addView(r, lp(MATCH, WRAP))
-            topicList.addView(View(this).apply { setBackgroundColor(LINE) }, lp(MATCH, dp(1)))
+            topicList.addView(divider(), lp(MATCH, dp(1)))
         }
     }
 
     private fun grab(t: TopicInfo) {
         val r = ros ?: return
+        if (t.name in actionTopics) return
         inspected = t
         inspName.text = t.name
         inspMeta.text = "${t.type} · from ${t.pubs.firstOrNull { it != Ros.CALLER } ?: "?"}"
         inspValue.text = "waiting for a message…"
         inspHex.text = ""
         inspImage.visibility = View.GONE
-        if (phone) inspPanel?.let { p -> diagScroll?.smoothScrollTo(0, p.top) }
+        if (!landscape || phone) inspPanel?.let { p -> diagScroll?.smoothScrollTo(0, p.top) }
         pool.execute {
             try {
                 val (d, type) = r.subscribe(t).use { s -> s.next() to s.type }
@@ -795,6 +973,7 @@ class MainActivity : Activity() {
         val sb = StringBuilder("Scout Control diagnostics ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())}\n")
         sb.append("Robot: ${prefs.getString("ip", "")}\nPorts: ")
         sb.append(ports.mapIndexed { i, (p, n) -> "$p $n=${portState[i]}" }.joinToString(", ")).append('\n')
+        sb.append("Wheel fix: assist=$assist gyroSign=$gyroSign turnTrim=$yawTrim sideTrim=$sideTrim\n")
         if (si == null) sb.append("ROS master: not connected\n") else {
             sb.append("Nodes: ${si.nodes.joinToString(", ")}\n\nTopics (pub/sub):\n")
             si.topics.forEach { sb.append("${it.name}  [${it.type}]  ${it.pubs.size}/${it.subs.size}  pubs=${it.pubs} subs=${it.subs}\n") }
@@ -839,22 +1018,133 @@ class MainActivity : Activity() {
         statusChip.setTextColor(if (ok) OK else BAD)
     }
 
+    /**
+     * Wheel-fault compensation. Trim adds turn/side in proportion to forward speed;
+     * heading hold (gyro) keeps the robot on the heading it had when you stopped steering.
+     */
+    private fun compensate(forward: Double, turn: Double, side: Double, userTurning: Boolean): Triple<Double, Double, Double> {
+        var t = turn + yawTrim * forward / 0.1
+        val s = side + sideTrim * forward / 0.1
+        if (assist && gyroSign != 0f) {
+            val yaw = yawRaw * gyroSign
+            if (userTurning || abs(forward) < 0.01) {
+                holdActive = false
+            } else {
+                if (!holdActive) { holdActive = true; holdTarget = yaw }
+                val err = holdTarget - yaw
+                t += (2.0 * err).coerceIn(-1.2, 1.2)
+            }
+        }
+        return Triple(forward, t, s)
+    }
+
     private fun onJoystick(x: Float, y: Float) {
-        val s = speeds[speedIdx]
-        val lin = y * s
-        val ang = -x * s * 4 + yawTrim * lin / 0.1
-        val side = sideTrim * lin / 0.1
-        pub?.drive(lin, ang, side)
-        telLin.text = String.format(Locale.US, "%.2f", lin)
-        telTurn.text = String.format(Locale.US, "%.2f", ang)
-        if (pub?.subscribers?.isEmpty() != false) telSafety.apply { text = "robot not listening"; setTextColor(BAD) }
-        else telSafety.apply { text = "Dead-man 0.4 s"; setTextColor(OK) }
+        val sp = speeds[speedIdx]
+        val forward = y * sp
+        val turn = -x * sp * 4
+        val userTurning = abs(x) > 0.15
+        // learn the gyro direction the first time you turn on the spot
+        if (assist && gyroSign == 0f && abs(turn) > 0.3 && abs(forward) < 0.05) {
+            calibAcc += Math.signum(turn) * gyroZ
+            calibN++
+            if (calibN >= 6) {
+                val avg = calibAcc / calibN
+                if (abs(avg) > 0.1) {
+                    gyroSign = if (avg > 0) 1f else -1f
+                    prefs.edit().putFloat("gyroSign", gyroSign).apply()
+                    toast("Gyro calibrated: heading hold is active")
+                }
+                calibAcc = 0.0; calibN = 0
+            }
+        }
+        val (f, t, s) = compensate(forward, turn, 0.0, userTurning)
+        pub?.drive(f, t, s)
+        telLin?.text = f2(f)
+        telTurn?.text = f2(t)
+        if (pub?.subscribers?.isEmpty() != false) telSafety?.apply { text = "robot not listening"; setTextColor(BAD) }
+        else telSafety?.apply { text = if (assist && gyroSign != 0f) "Heading hold" else "Dead-man 0.4 s"; setTextColor(OK) }
     }
 
     private fun onJoystickRelease() {
         pub?.stop()
-        telLin.text = "0.00"
-        telTurn.text = "0.00"
+        holdActive = false
+        telLin?.text = "0.00"
+        telTurn?.text = "0.00"
+    }
+
+    /** STOP: stops our commands and cancels anything the robot is doing on its own. */
+    private fun stopAll() {
+        if (::joystick.isInitialized) joystick.release()
+        pub?.stop()
+        cancelDock()
+        val r = ros
+        if (r != null) pool.execute {
+            for (srv in listOf("/NavPathNode/nav_cancel", "/NavPathNode/nav_patrol_stop", "/CoreNode/nav_cancel")) {
+                try { r.callService(srv, ByteArray(0), 3000) } catch (_: Exception) {}
+            }
+        }
+        toast("Stopped")
+    }
+
+    private fun showWheelDialog() {
+        val p = col(10).apply { setPadding(dp(20), dp(12), dp(20), dp(4)) }
+        p.addView(tv("For a weak or dead wheel. Drive forward slowly: if the robot curves, change Turn; if it drifts sideways, change Side.", 13f, MUTED))
+        val sw = Switch(this).apply {
+            text = "Heading hold (gyro)"
+            textSize = 15f
+            setTextColor(TX)
+            isChecked = assist
+        }
+        p.addView(sw, lp(MATCH, dp(48)))
+        val calib = tv("", 12f, MUTED)
+        fun paintCalib() {
+            calib.text = when {
+                !sw.isChecked -> "Off: the robot only uses its own straight-line correction."
+                gyroSign == 0f -> "Not calibrated: turn on the spot once (joystick left or right) to learn the gyro direction."
+                else -> "Active: keeps the heading while you drive without steering."
+            }
+        }
+        paintCalib()
+        sw.setOnCheckedChangeListener { _, on ->
+            assist = on
+            prefs.edit().putBoolean("assist", on).apply()
+            paintCalib()
+            paintWheelBtn()
+            if (on) startImu()
+        }
+        p.addView(calib)
+        p.addView(btn("Re-learn gyro direction", BTN, TX, 13f) {
+            gyroSign = 0f
+            prefs.edit().putFloat("gyroSign", 0f).apply()
+            paintCalib()
+        }, lp(MATCH, dp(44)))
+        fun trimRow(label: String, get: () -> Double, set: (Double) -> Unit) {
+            val r = row(8)
+            r.addView(tv(label, 14f), lp(0, WRAP, 1f))
+            val value = tv(String.format(Locale.US, "%+.2f", get()), 14f, TX, bold = true, mono = true).apply { gravity = Gravity.CENTER }
+            fun step(d: Double) {
+                set(Math.round((get() + d) * 100) / 100.0)
+                value.text = String.format(Locale.US, "%+.2f", get())
+                prefs.edit().putFloat("yawTrim", yawTrim.toFloat()).putFloat("sideTrim", sideTrim.toFloat()).apply()
+                paintWheelBtn()
+            }
+            r.addView(btn("−", BTN, TX, 18f) { step(-0.05) }, lp(dp(48), dp(44)))
+            r.addView(value, lp(dp(64), WRAP))
+            r.addView(btn("+", BTN, TX, 18f) { step(0.05) }, lp(dp(48), dp(44)))
+            p.addView(r, lp(MATCH, WRAP))
+        }
+        trimRow("Turn trim (+ left)", { yawTrim }, { yawTrim = it })
+        trimRow("Side trim", { sideTrim }, { sideTrim = it })
+        AlertDialog.Builder(this)
+            .setTitle("Wheel fix")
+            .setView(ScrollView(this).apply { addView(p) })
+            .setNegativeButton("Reset trim") { _, _ ->
+                yawTrim = 0.0; sideTrim = 0.0
+                prefs.edit().putFloat("yawTrim", 0f).putFloat("sideTrim", 0f).apply()
+                paintWheelBtn()
+            }
+            .setPositiveButton("Done", null)
+            .show()
     }
 
     private fun savePhoto() {
@@ -869,6 +1159,9 @@ class MainActivity : Activity() {
         }
     }
 
+    // ------------------------------------------------------------------ background loops
+    private fun topic(name: String): TopicInfo? = info?.topics?.firstOrNull { it.name == name && it.pubs.any { p -> p != Ros.CALLER } }
+
     private fun startLoops() {
         val r = ros ?: return
         if (!isResumedNow) return
@@ -876,13 +1169,23 @@ class MainActivity : Activity() {
         pool.execute { pingLoop(r, g) }
         pool.execute { cameraLoop(r, g) }
         pool.execute { batteryLoop(r, g) }
+        pool.execute { objLoop(r, g) }
+        pool.execute { activityLoop(r, g, "/patrol_status") }
+        pool.execute { activityLoop(r, g, "/CoreNode/going_home_status") }
+        if (assist) pool.execute { imuLoop(r, g) }
+    }
+
+    private fun startImu() {
+        val r = ros ?: return
+        val g = generation.get()
+        pool.execute { imuLoop(r, g) }
     }
 
     private fun pingLoop(r: Ros, g: Int) {
         while (alive(g)) {
             try {
                 val ms = r.ping()
-                ui.post { latencyChip.text = "$ms ms"; setStatus(true, "Connected · local, no cloud") }
+                ui.post { latencyChip.text = "$ms ms"; setStatus(true, "Connected · local") }
             } catch (e: Exception) {
                 ui.post { latencyChip.text = "– ms"; setStatus(false, "Connection lost") }
             }
@@ -891,13 +1194,12 @@ class MainActivity : Activity() {
     }
 
     private fun cameraLoop(r: Ros, g: Int) {
-        val si = info ?: return
-        val t = si.topics.firstOrNull {
+        val t = topic("/CoreNode/jpg") ?: info?.topics?.firstOrNull {
             val s = (it.name + " " + it.type).lowercase(Locale.US)
             (s.contains("jpg") || s.contains("jpeg") || s.contains("compressed")) && it.pubs.any { p -> p != Ros.CALLER }
         }
         if (t == null) {
-            ui.post { cameraLabel.text = "No JPEG camera topic found: copy a Diagnose report for me" }
+            ui.post { cameraLabel.text = "No JPEG camera topic found" }
             return
         }
         var last = 0L
@@ -908,24 +1210,96 @@ class MainActivity : Activity() {
                     while (alive(g)) {
                         val d = s.next()
                         val now = System.currentTimeMillis()
-                        if (now - last < 80) continue
+                        if (now - last < 66) continue
                         val j = Decode.findJpeg(d) ?: continue
                         val bmp = BitmapFactory.decodeByteArray(j, 0, j.size) ?: continue
                         last = now
                         lastJpeg = j
+                        frameW = bmp.width
+                        frameH = bmp.height
                         ui.post { cameraImage.setImageBitmap(bmp) }
+                        vision.submit(bmp, now)
                     }
                 }
             } catch (e: Exception) {
-                ui.post { cameraLabel.text = "Camera ${t.name}: ${e.message ?: "no frames"}, retrying" }
+                ui.post { cameraLabel.text = "Camera: ${e.message ?: "no frames"}, retrying" }
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { return }
+            }
+        }
+    }
+
+    /** Robot's on-board detector, roller_eye/detect: seq, score, index, name, width, height, top, left, bottom, right, stamp. */
+    private fun objLoop(r: Ros, g: Int) {
+        val t = topic("/CoreNode/obj") ?: return
+        while (alive(g)) {
+            if (!vision.isEnabled("robot_ai")) {
+                try { Thread.sleep(500) } catch (_: InterruptedException) { return }
+                continue
+            }
+            try {
+                r.subscribe(t).use { s ->
+                    s.setTimeout(2000)
+                    val recent = LinkedHashMap<String, Pair<Long, Detection>>()
+                    while (alive(g) && vision.isEnabled("robot_ai")) {
+                        val d = try { s.next() } catch (_: java.net.SocketTimeoutException) { null }
+                        val now = System.currentTimeMillis()
+                        if (d != null) {
+                            val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
+                            bb.int
+                            val score = bb.float
+                            bb.int
+                            val n = bb.int
+                            val name = String(d, bb.position(), n, Charsets.UTF_8)
+                            bb.position(bb.position() + n)
+                            val w = bb.int.toFloat().coerceAtLeast(1f)
+                            val h = bb.int.toFloat().coerceAtLeast(1f)
+                            val top = bb.float; val left = bb.float; val bottom = bb.float; val right = bb.float
+                            val det = Detection(name, score, RectF(left / w, top / h, right / w, bottom / h), "robot_ai")
+                            recent[name] = now to det
+                        }
+                        recent.entries.removeAll { now - it.value.first > 700 }
+                        vision.publishExternal("robot_ai", recent.values.map { it.second })
+                    }
+                }
+            } catch (_: Exception) {
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { return }
+            }
+        }
+    }
+
+    /** Integrates gyro z (sensor_msgs/Imu angular_velocity.z) into yawRaw. */
+    private fun imuLoop(r: Ros, g: Int) {
+        val t = topic("/SensorNode/imu") ?: run { ui.post { toast("No gyro topic on this robot") }; return }
+        var lastStamp = 0.0
+        while (alive(g) && assist) {
+            try {
+                r.subscribe(t).use { s ->
+                    while (alive(g) && assist) {
+                        val d = s.next()
+                        val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
+                        bb.int // seq
+                        val stamp = (bb.int.toLong() and 0xffffffffL) + (bb.int.toLong() and 0xffffffffL) / 1e9
+                        val fl = bb.int
+                        // skip frame_id, orientation (4 doubles), orientation covariance (9 doubles), angular x, y
+                        val gzPos = 12 + 4 + fl + 32 + 72 + 16
+                        if (d.size < gzPos + 8) continue
+                        val gz = bb.getDouble(gzPos)
+                        gyroZ = gz
+                        if (lastStamp > 0) {
+                            val dt = stamp - lastStamp
+                            if (dt in 0.0..0.1) yawRaw += gz * dt
+                        }
+                        lastStamp = stamp
+                    }
+                }
+            } catch (_: Exception) {
                 try { Thread.sleep(2000) } catch (_: InterruptedException) { return }
             }
         }
     }
 
     private fun batteryLoop(r: Ros, g: Int) {
-        val si = info ?: return
-        val t = si.topics.firstOrNull { it.name == "/SensorNode/simple_battery_status" && it.pubs.isNotEmpty() } ?: return
+        val t = topic("/SensorNode/simple_battery_status") ?: return
         while (alive(g)) {
             try {
                 r.subscribe(t).use { s ->
@@ -946,6 +1320,36 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Shows when the robot drives by itself: patrols and returning to the charger. */
+    private fun activityLoop(r: Ros, g: Int, name: String) {
+        val t = topic(name) ?: return
+        while (alive(g)) {
+            try {
+                r.subscribe(t).use { s ->
+                    s.setTimeout(600_000)
+                    while (alive(g)) {
+                        val d = s.next()
+                        val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
+                        val v = bb.int
+                        val text: String? = if (name == "/patrol_status") {
+                            val n = bb.int
+                            val pname = String(d, 8, minOf(n, d.size - 8), Charsets.UTF_8)
+                            if (v == 0) "Patrolling${if (pname.isNotBlank()) ": $pname" else ""} · STOP cancels" else null
+                        } else {
+                            if (v in listOf(1, 2, 3, 8)) "Returning to charger · STOP cancels" else null
+                        }
+                        ui.post {
+                            if (text == null) activityChip.visibility = View.GONE
+                            else { activityChip.text = text; activityChip.visibility = View.VISIBLE }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                try { Thread.sleep(3000) } catch (_: InterruptedException) { return }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ night + dock
     private fun toggleNight() {
         val r = ros ?: run { toast("Not connected"); return }
@@ -956,8 +1360,8 @@ class MainActivity : Activity() {
                 r.callService("/CoreNode/adjust_light", Decode.int32(if (turnOn) 3 else 4))
                 ui.post {
                     nightOn = turnOn
-                    nightBtn.text = if (turnOn) "Night IR: max" else "Night IR"
-                    nightBtn.background = rounded(if (turnOn) Color.parseColor("#2A2410") else PANEL, 12)
+                    nightBtn.text = if (turnOn) "Night: max" else "Night IR"
+                    nightBtn.background = rounded(if (turnOn) AMBER_BG else PANEL, 12)
                     nightBtn.setTextColor(if (turnOn) ACCENT else TX)
                 }
             } catch (e: Exception) {
@@ -980,11 +1384,10 @@ class MainActivity : Activity() {
     private fun toggleDock() {
         if (dockSub != null) { cancelDock(); toast("Docking cancelled"); return }
         val r = ros ?: run { toast("Not connected"); return }
-        val t = info?.topics?.firstOrNull { it.name == "/CoreNode/backing_up" && it.pubs.isNotEmpty() }
-            ?: run { toast("This robot has no docking topic"); return }
+        val t = topic("/CoreNode/backing_up") ?: run { toast("This robot has no docking topic"); return }
         joystick.release()
         pub?.stop()
-        dockBtn.text = "Docking… (tap to cancel)"
+        dockBtn.text = "Docking…"
         dockBtn.setTextColor(ACCENT)
         pool.execute {
             try {
@@ -994,8 +1397,8 @@ class MainActivity : Activity() {
                 while (dockSub === s) {
                     val st = ByteBuffer.wrap(s.next()).order(ByteOrder.LITTLE_ENDIAN).int
                     val txt = when (st) {
-                        1 -> "looking for the charger"; 2 -> "aligning"; 3 -> "backing in"
-                        4 -> "docked"; 5 -> "failed"; 7 -> "cancelled"; 8 -> "searching again"
+                        1 -> "searching"; 2 -> "aligning"; 3 -> "backing in"
+                        4 -> "docked"; 5 -> "failed"; 7 -> "cancelled"; 8 -> "searching"
                         else -> null
                     }
                     if (txt != null) ui.post { if (dockSub === s) dockBtn.text = "Dock: $txt" }

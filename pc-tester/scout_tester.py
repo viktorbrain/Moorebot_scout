@@ -327,7 +327,7 @@ class TwistPublisher:
                     lin, ang = 0.0, 0.0
                 else:
                     continue
-                msg = struct.pack("<6d", lin, 0, 0, 0, 0, ang)
+                msg = struct.pack("<6d", 0, lin, 0, 0, 0, ang)  # Scout: linear.y = forward
                 pkt = struct.pack("<I", len(msg)) + msg
                 alive = []
                 for c in self.conns:

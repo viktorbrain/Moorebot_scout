@@ -433,7 +433,7 @@ object Decode {
                 "roller_eye/status" -> value = "status " + statusArray(d).joinToString(", ", "[", "]")
                 "geometry_msgs/Twist" -> if (d.size >= 48) {
                     val v = DoubleArray(6) { bb.getDouble(it * 8) }
-                    value = String.format("lin %.2f · ang %.2f", v[0], v[5])
+                    value = String.format("fwd %.2f · side %.2f · turn %.2f", v[1], v[0], v[5])
                 }
             }
         } catch (_: Exception) {
