@@ -139,8 +139,8 @@ class MainActivity : Activity() {
     @Volatile private var lookOn = false
     private var smCx = 0f
     private var smH = 0f
-    private var followTargetH = 0.58f  // fallback box-height target (when ToF has no reading)
-    private var followTargetDist = 0.5f  // desired distance to target, metres (primary, from ToF)
+    private var followSize = 0.60f  // desired person box height (bigger = closer); ToF points at the floor so box size is the reliable distance cue
+    @Volatile private var smTof = Float.NaN
     private lateinit var lookBtn: Button
 
     // layout mode
@@ -218,8 +218,7 @@ class MainActivity : Activity() {
         assist = prefs.getBoolean("assist", false)
         gyroSign = prefs.getFloat("gyroSign", 0f)
         showBoxes = prefs.getBoolean("showBoxes", true)
-        followTargetH = prefs.getFloat("followTargetH", 0.58f)
-        followTargetDist = prefs.getFloat("followTargetDist", 0.5f)
+        followSize = prefs.getFloat("followSize", 0.60f)
         requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
@@ -1265,7 +1264,7 @@ class MainActivity : Activity() {
      * Wheel-fault compensation. Trim adds turn/side in proportion to forward speed;
      * heading hold (gyro) keeps the robot on the heading it had when you stopped steering.
      */
-    private fun tofClose(): Boolean { val d = tofM; return !d.isNaN() && d > 0.02f && d < STOP_DIST }
+    private fun tofClose(): Boolean { val d = smTof; return !d.isNaN() && d > 0.02f && d < 0.14f }
 
     private fun compensate(forward: Double, turn: Double, side: Double, userTurning: Boolean): Triple<Double, Double, Double> {
         var fwd = forward
@@ -1370,33 +1369,29 @@ class MainActivity : Activity() {
                     val absCx = abs(smCx)
                     // turn-first: re-centre by rotating, and only drive forward once roughly centred,
                     // so the dead wheel can't throw us off course during a big turn
-                    val turn = if (absCx > 0.08f) (-smCx * 1.2f).coerceIn(-0.5f, 0.5f).toDouble() else 0.0
+                    val turn = if (absCx > 0.08f) {
+                        val mag = (absCx * 1.8f).coerceIn(0.22f, 0.6f)
+                        (if (smCx > 0f) -mag else mag).toDouble()
+                    } else 0.0
                     val centred = absCx < 0.16f
-                    val d = tofM
-                    val useTof = !d.isNaN() && d in 0.08f..3.0f
-                    val fwd = if (!centred) 0.0 else if (useTof) {
-                        when {
-                            d > followTargetDist + 0.12f -> 0.11   // too far: approach
-                            d < followTargetDist - 0.10f -> -0.06   // too close: ease back
-                            else -> 0.0
-                        }
-                    } else {
-                        // no ToF echo (target still far): use box height as a rough cue
-                        when { smH < 0.42f -> 0.11; smH > 0.74f -> -0.05; else -> 0.0 }
+                    val fwd = if (!centred) 0.0 else when {
+                        smH < followSize - 0.12f -> 0.11    // target small (far): approach
+                        smH > followSize + 0.16f -> -0.05   // target very large (almost touching): ease back
+                        else -> 0.0                          // wide comfortable band: hold, no bounce
                     }
                     robotControl.drive(fwd, turn)
                     val tnow = System.currentTimeMillis()
                     if (tnow - followLogAt > 400) {
                         followLogAt = tnow
-                        logln(String.format(Locale.US, "FOLLOW cx=%+.2f tof=%s h=%.2f -> fwd=%.2f turn=%+.2f", smCx, if (useTof) String.format(Locale.US, "%.2f", d) else "--", smH, fwd, turn))
+                        logln(String.format(Locale.US, "FOLLOW cx=%+.2f h=%.2f tof=%.2f -> fwd=%.2f turn=%+.2f", smCx, smH, smTof, fwd, turn))
                     }
                     telSafety?.apply {
                         text = when {
                             tofGated -> "Follow · obstacle"
                             !centred -> "Follow · aiming"
-                            fwd > 0 -> "Follow · closing" + (if (useTof) String.format(Locale.US, " %.2fm", d) else "")
+                            fwd > 0 -> "Follow · closing"
                             fwd < 0 -> "Follow · backing"
-                            else -> "Follow · holding" + (if (useTof) String.format(Locale.US, " %.2fm", d) else "")
+                            else -> "Follow · holding"
                         }
                         setTextColor(if (tofGated) BAD else OK)
                     }
@@ -1418,17 +1413,17 @@ class MainActivity : Activity() {
 
     private fun showFollowSettings() {
         val p = col(10).apply { setPadding(dp(20), dp(14), dp(20), dp(4)) }
-        p.addView(tv("Follow distance (uses the front sensor)", 15f, TX, bold = true))
+        p.addView(tv("Follow distance", 15f, TX, bold = true))
         val lbl = tv("", 13f, MUTED)
-        fun desc() = String.format(Locale.US, "Keep ~%.2f m from the target", followTargetDist)
+        fun desc() = when { followSize >= 0.68f -> "Close"; followSize >= 0.55f -> "Medium"; followSize >= 0.48f -> "Far"; else -> "Very far" }
         lbl.text = desc()
         p.addView(lbl)
         val bar = android.widget.SeekBar(this).apply {
             max = 100
-            progress = (((followTargetDist - 0.30f) / (1.20f - 0.30f)) * 100).toInt().coerceIn(0, 100)
+            progress = (((followSize - 0.45f) / (0.78f - 0.45f)) * 100).toInt().coerceIn(0, 100)
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: android.widget.SeekBar, v: Int, u: Boolean) {
-                    followTargetDist = 0.30f + (v / 100f) * (1.20f - 0.30f)
+                    followSize = 0.45f + (v / 100f) * (0.78f - 0.45f)
                     lbl.text = desc()
                 }
                 override fun onStartTrackingTouch(sb: android.widget.SeekBar) {}
@@ -1436,11 +1431,11 @@ class MainActivity : Activity() {
             })
         }
         p.addView(bar, lp(MATCH, WRAP))
-        p.addView(tv("Left = closer, right = farther. Long-press Follow to reach this again.", 12f, MUTED))
+        p.addView(tv("Left = follow from farther, right = closer. Long-press Follow to reach this again.", 12f, MUTED))
         AlertDialog.Builder(this)
             .setTitle("Follow settings")
             .setView(p)
-            .setPositiveButton("Done") { _, _ -> prefs.edit().putFloat("followTargetDist", followTargetDist).apply() }
+            .setPositiveButton("Done") { _, _ -> prefs.edit().putFloat("followSize", followSize).apply() }
             .show()
     }
 
@@ -1544,7 +1539,10 @@ class MainActivity : Activity() {
                         val d = s.next()
                         if (d.size >= 4) {
                             val range = ByteBuffer.wrap(d, d.size - 4, 4).order(ByteOrder.LITTLE_ENDIAN).float
-                            if (!range.isNaN() && range in 0f..8f) tofM = range
+                            if (!range.isNaN() && range in 0f..8f) {
+                                tofM = range
+                                smTof = if (smTof.isNaN()) range else smTof + 0.3f * (range - smTof)
+                            }
                         }
                     }
                 }
