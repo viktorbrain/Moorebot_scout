@@ -1,12 +1,14 @@
 package hu.viktornagy.scout
 
 import android.app.Activity
+import android.Manifest
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -114,6 +116,21 @@ class MainActivity : Activity() {
 
     // vision
     private val vision = VisionHub()
+
+    // follow / tof / voice
+    private val STOP_DIST = 0.22f
+    private var followOn = false
+    private var followTarget = "person"
+    @Volatile private var tgtCx = 0f
+    @Volatile private var tgtH = 0f
+    @Volatile private var tgtStamp = 0L
+    @Volatile private var tofM = Float.NaN
+    @Volatile private var tofGated = false
+    private lateinit var followBtn: Button
+    private lateinit var voiceBtn: Button
+    private var voice: VoiceController? = null
+    private val AUDIO_REQ = 77
+    private val followHandler = Handler(Looper.getMainLooper())
 
     // layout mode
     private val phone by lazy { resources.configuration.smallestScreenWidthDp < 600 }
@@ -225,6 +242,8 @@ class MainActivity : Activity() {
         if (::joystick.isInitialized) joystick.release()
         pub?.stop()
         cancelDock()
+        if (followOn) setFollow(false)
+        voice?.stop()
     }
 
     override fun onDestroy() {
@@ -233,6 +252,7 @@ class MainActivity : Activity() {
         pool.execute { p?.shutdown() }
         pool.shutdown()
         vision.shutdown()
+        voice?.stop()
     }
 
     // ------------------------------------------------------------------ vision setup
@@ -250,6 +270,13 @@ class MainActivity : Activity() {
                 if (::overlay.isInitialized) overlay.show(if (showBoxes) dets else emptyList(), frameW, frameH)
                 diagOverlay?.show(if (showBoxes) dets else emptyList(), frameW, frameH)
                 val robot = dets.filter { it.source == "robot_ai" }
+                val tgt = robot.filter { it.label == "person" || it.label == "cat" || it.label == "dog" }.maxByOrNull { it.score }
+                if (tgt != null) {
+                    tgtCx = (tgt.box.left + tgt.box.right) / 2f
+                    tgtH = tgt.box.bottom - tgt.box.top
+                    tgtStamp = System.currentTimeMillis()
+                    followTarget = tgt.label
+                }
                 detText?.text = when {
                     !vision.isEnabled("robot_ai") -> "Onboard detection is off"
                     robot.isEmpty() -> "Nothing detected"
@@ -489,6 +516,9 @@ class MainActivity : Activity() {
         wheelBtn = btn("Wheel fix", PANEL, TX) { showWheelDialog() }
         paintWheelBtn()
         val stopBtn = btn("STOP", STOP, Color.WHITE, 20f) { stopAll() }
+        followBtn = btn("Follow", PANEL, TX) { setFollow(!followOn) }
+        voiceBtn = btn("Voice", PANEL, TX) { toggleVoice() }
+        paintFollowBtn(); paintVoiceBtn()
 
         when {
             compact -> {
@@ -497,9 +527,13 @@ class MainActivity : Activity() {
                 val left = col(8)
                 left.addView(cam, lp(MATCH, 0, 1f))
                 val actions = row(6)
-                listOf(photoBtn, nightBtn, dockBtn, wheelBtn).forEach { actions.addView(it, lp(0, dp(46), 1f)) }
-                actions.addView(stopBtn, lp(0, dp(46), 1.3f))
+                listOf(photoBtn, nightBtn, dockBtn, wheelBtn).forEach { actions.addView(it, lp(0, dp(44), 1f)) }
                 left.addView(actions, lp(MATCH, WRAP))
+                val actions2 = row(6)
+                actions2.addView(followBtn, lp(0, dp(46), 1.4f))
+                actions2.addView(voiceBtn, lp(0, dp(46), 1f))
+                actions2.addView(stopBtn, lp(0, dp(46), 1.4f))
+                left.addView(actions2, lp(MATCH, WRAP))
                 body.addView(left, lp(0, MATCH, 1f))
                 body.addView(ScrollView(this).apply { isFillViewport = true; addView(card) }, lp(dp(js + 40), MATCH))
                 v.addView(body, lp(MATCH, 0, 1f))
@@ -515,6 +549,10 @@ class MainActivity : Activity() {
                 val actions = row(8)
                 listOf(photoBtn, nightBtn, dockBtn, wheelBtn).forEach { actions.addView(it, lp(0, dp(50), 1f)) }
                 v.addView(actions, lp(MATCH, WRAP))
+                val actions2 = row(8)
+                actions2.addView(followBtn, lp(0, dp(52), 1f))
+                actions2.addView(voiceBtn, lp(0, dp(52), 1f))
+                v.addView(actions2, lp(MATCH, WRAP))
                 v.addView(stopBtn, lp(MATCH, dp(64)))
                 return ScrollView(this).apply { isFillViewport = true; addView(v) }
             }
@@ -534,6 +572,10 @@ class MainActivity : Activity() {
                 g2.addView(nightBtn, lp(0, dp(56), 1f))
                 g2.addView(dockBtn, lp(0, dp(56), 1f))
                 right.addView(g2, lp(MATCH, WRAP))
+                val g3 = row(10)
+                g3.addView(followBtn, lp(0, dp(56), 1f))
+                g3.addView(voiceBtn, lp(0, dp(56), 1f))
+                right.addView(g3, lp(MATCH, WRAP))
                 right.addView(View(this), lp(MATCH, 0, 1f))
                 right.addView(stopBtn, lp(MATCH, dp(76)))
                 val rs = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false }
@@ -1164,12 +1206,17 @@ class MainActivity : Activity() {
      * Wheel-fault compensation. Trim adds turn/side in proportion to forward speed;
      * heading hold (gyro) keeps the robot on the heading it had when you stopped steering.
      */
+    private fun tofClose(): Boolean { val d = tofM; return !d.isNaN() && d > 0.02f && d < STOP_DIST }
+
     private fun compensate(forward: Double, turn: Double, side: Double, userTurning: Boolean): Triple<Double, Double, Double> {
-        var t = turn + yawTrim * forward / 0.1
-        val s = side + sideTrim * forward / 0.1
+        var fwd = forward
+        tofGated = false
+        if (fwd > 0 && tofClose()) { fwd = 0.0; tofGated = true }
+        var t = turn + yawTrim * fwd / 0.1
+        val s = side + sideTrim * fwd / 0.1
         if (assist && gyroSign != 0f) {
             val yaw = yawRaw * gyroSign
-            if (userTurning || abs(forward) < 0.01) {
+            if (userTurning || abs(fwd) < 0.01) {
                 holdActive = false
             } else {
                 if (!holdActive) { holdActive = true; holdTarget = yaw }
@@ -1177,10 +1224,11 @@ class MainActivity : Activity() {
                 t += (2.0 * err).coerceIn(-1.2, 1.2)
             }
         }
-        return Triple(forward, t, s)
+        return Triple(fwd, t, s)
     }
 
     private fun onJoystick(x: Float, y: Float) {
+        if (followOn) setFollow(false)
         val sp = speeds[speedIdx]
         val forward = y * sp
         val turn = -x * sp * 4
@@ -1204,6 +1252,7 @@ class MainActivity : Activity() {
         telLin?.text = f2(f)
         telTurn?.text = f2(t)
         if (pub?.subscribers?.isEmpty() != false) telSafety?.apply { text = "robot not listening"; setTextColor(BAD) }
+        else if (tofGated) telSafety?.apply { text = String.format(Locale.US, "obstacle %.2f m", tofM); setTextColor(BAD) }
         else telSafety?.apply { text = if (assist && gyroSign != 0f) "Heading hold" else "Dead-man 0.4 s"; setTextColor(OK) }
     }
 
@@ -1226,6 +1275,116 @@ class MainActivity : Activity() {
             }
         }
         toast("Stopped")
+    }
+
+    // ---- Follow ----
+    private fun setFollow(on: Boolean) {
+        followOn = on
+        paintFollowBtn()
+        if (on) {
+            if (ros == null) { toast("Run test first"); followOn = false; paintFollowBtn(); return }
+            if (!vision.isEnabled("robot_ai")) { setRobotAi(true); paintVision() }
+            tgtStamp = 0
+            followHandler.removeCallbacks(followRunnable)
+            followHandler.post(followRunnable)
+            toast("Follow on (person/cat/dog)")
+        } else {
+            followHandler.removeCallbacks(followRunnable)
+            pub?.stop()
+        }
+    }
+
+    private val followRunnable = object : Runnable {
+        override fun run() {
+            if (!followOn) return
+            if (ros != null) {
+                val age = System.currentTimeMillis() - tgtStamp
+                if (age < 1200) {
+                    val cx = tgtCx - 0.5f
+                    val turn = (-cx * 1.4f).coerceIn(-0.6f, 0.6f).toDouble()
+                    val fwd = when { tgtH < 0.50f -> 0.12; tgtH > 0.75f -> -0.08; else -> 0.0 }
+                    robotControl.drive(fwd, turn)
+                    telSafety?.apply { text = if (tofGated) "Follow · obstacle" else "Following $followTarget"; setTextColor(if (tofGated) BAD else OK) }
+                } else {
+                    pub?.stop()
+                    telSafety?.apply { text = "Follow · no target"; setTextColor(MUTED) }
+                }
+            }
+            followHandler.postDelayed(this, 200)
+        }
+    }
+
+    private fun paintFollowBtn() {
+        if (!::followBtn.isInitialized) return
+        followBtn.text = if (followOn) "Follow: on" else "Follow"
+        followBtn.background = rounded(if (followOn) AMBER_BG else PANEL, 12)
+        followBtn.setTextColor(if (followOn) ACCENT else TX)
+    }
+
+    // ---- Voice ----
+    private fun paintVoiceBtn() {
+        if (!::voiceBtn.isInitialized) return
+        val on = voice?.active == true
+        voiceBtn.text = if (on) "Voice: on" else "Voice"
+        voiceBtn.background = rounded(if (on) AMBER_BG else PANEL, 12)
+        voiceBtn.setTextColor(if (on) ACCENT else TX)
+    }
+
+    private fun toggleVoice() {
+        if (voice?.active == true) { voice?.stop(); return }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), AUDIO_REQ)
+            return
+        }
+        startVoice()
+    }
+
+    private fun startVoice() {
+        if (voice == null) voice = VoiceController(this, { t -> onVoice(t) }, { _ -> paintVoiceBtn() })
+        if (voice?.available() != true) { toast("Speech recognition not available"); return }
+        voice?.start()
+        toast("Listening: stop / follow / kövess / dock / photo")
+    }
+
+    override fun onRequestPermissionsResult(req: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(req, perms, res)
+        if (req == AUDIO_REQ && res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) startVoice()
+        else if (req == AUDIO_REQ) toast("Microphone permission needed for voice commands")
+    }
+
+    private fun onVoice(textRaw: String) {
+        val t = textRaw.lowercase(Locale.ROOT)
+        fun has(vararg k: String) = k.any { t.contains(it) }
+        when {
+            has("stop", "állj", "allj", "ne menj") -> { stopAll(); if (followOn) setFollow(false) }
+            has("kövess", "kovess", "follow", "köves") -> setFollow(true)
+            has("maradj", "stay", "elég", "eleg", "stop follow") -> setFollow(false)
+            has("dock", "dokk", "haza", "töltő", "tolto") -> toggleDock()
+            has("fotó", "foto", "photo", "kép", "kep", "picture") -> savePhoto()
+            has("éjjel", "ejjel", "night", "sötét", "sotet") -> toggleNight()
+            else -> { toast("Heard: $textRaw"); return }
+        }
+        toast("✓ $textRaw")
+    }
+
+    /** Front distance sensor (sensor_msgs/Range): the trailing float32 is the range in metres. */
+    private fun tofLoop(r: Ros, g: Int) {
+        val t = topic("/SensorNode/tof") ?: return
+        while (alive(g)) {
+            try {
+                r.subscribe(t).use { s ->
+                    while (alive(g)) {
+                        val d = s.next()
+                        if (d.size >= 4) {
+                            val range = ByteBuffer.wrap(d, d.size - 4, 4).order(ByteOrder.LITTLE_ENDIAN).float
+                            if (!range.isNaN() && range in 0f..8f) tofM = range
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                try { Thread.sleep(2000) } catch (_: InterruptedException) { return }
+            }
+        }
     }
 
     private fun showWheelDialog() {
@@ -1328,6 +1487,7 @@ class MainActivity : Activity() {
         pool.execute { objLoop(r, g) }
         pool.execute { activityLoop(r, g, "/patrol_status") }
         pool.execute { activityLoop(r, g, "/CoreNode/going_home_status") }
+        pool.execute { tofLoop(r, g) }
         if (imuWanted()) pool.execute { imuLoop(r, g) }
     }
 
