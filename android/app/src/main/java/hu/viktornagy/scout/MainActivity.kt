@@ -141,6 +141,7 @@ class MainActivity : Activity() {
     private var smH = 0f
     private var followSize = 0.60f  // desired person box height (bigger = closer); ToF points at the floor so box size is the reliable distance cue
     @Volatile private var smTof = Float.NaN
+    private var lastSeenSide = 1f
     private lateinit var lookBtn: Button
 
     // layout mode
@@ -1362,23 +1363,26 @@ class MainActivity : Activity() {
             if (!followOn) return
             if (ros != null) {
                 val age = System.currentTimeMillis() - tgtStamp
-                if (age < 1500) {
+                if (age < 1200) {
                     // smooth the detector signal (it updates only ~1.6x/s and jumps around)
                     smCx += 0.45f * ((tgtCx - 0.5f) - smCx)
                     smH += 0.45f * (tgtH - smH)
+                    lastSeenSide = if (smCx >= 0f) 1f else -1f
                     val absCx = abs(smCx)
-                    // turn-first: re-centre by rotating, and only drive forward once roughly centred,
-                    // so the dead wheel can't throw us off course during a big turn
-                    val turn = if (absCx > 0.08f) {
-                        val mag = (absCx * 1.8f).coerceIn(0.22f, 0.6f)
+                    // steer WHILE driving (unicycle): curve toward the target instead of stop-turn-stop,
+                    // so a veer from the dead wheel is corrected on the move and we don't lose the target
+                    val turn = if (absCx > 0.06f) {
+                        val mag = (absCx * 1.9f).coerceIn(0.22f, 0.6f)
                         (if (smCx > 0f) -mag else mag).toDouble()
                     } else 0.0
-                    val centred = absCx < 0.16f
-                    val fwd = if (!centred) 0.0 else when {
-                        smH < followSize - 0.12f -> 0.11    // target small (far): approach
-                        smH > followSize + 0.16f -> -0.05   // target very large (almost touching): ease back
-                        else -> 0.0                          // wide comfortable band: hold, no bounce
+                    val approach = when {
+                        smH < followSize - 0.12f -> 0.12    // far: approach
+                        smH > followSize + 0.16f -> -0.05   // almost touching: ease back
+                        else -> 0.0                          // comfortable band: hold
                     }
+                    // slow the forward part when far off-centre, so it curves tighter rather than arcing wide
+                    val slow = (1f - (absCx * 1.8f).coerceIn(0f, 0.8f))
+                    val fwd = if (approach > 0) approach * slow else approach
                     robotControl.drive(fwd, turn)
                     val tnow = System.currentTimeMillis()
                     if (tnow - followLogAt > 400) {
@@ -1388,16 +1392,26 @@ class MainActivity : Activity() {
                     telSafety?.apply {
                         text = when {
                             tofGated -> "Follow · obstacle"
-                            !centred -> "Follow · aiming"
+                            fwd > 0 && absCx > 0.12f -> "Follow · tracking"
                             fwd > 0 -> "Follow · closing"
                             fwd < 0 -> "Follow · backing"
+                            absCx > 0.12f -> "Follow · aiming"
                             else -> "Follow · holding"
                         }
                         setTextColor(if (tofGated) BAD else OK)
                     }
+                } else if (age < 4000) {
+                    // briefly lost: rotate toward where the target last was, to re-acquire
+                    val turn = (-lastSeenSide * 0.35f).toDouble()
+                    robotControl.drive(0.0, turn)
+                    if (System.currentTimeMillis() - followLogAt > 400) {
+                        followLogAt = System.currentTimeMillis()
+                        logln(String.format(Locale.US, "FOLLOW search (lost %.1fs) turn=%+.2f", age / 1000f, turn))
+                    }
+                    telSafety?.apply { text = "Follow · searching"; setTextColor(ACCENT) }
                 } else {
                     pub?.stop()
-                    telSafety?.apply { text = "Follow · no target"; setTextColor(MUTED) }
+                    telSafety?.apply { text = "Follow · lost"; setTextColor(MUTED) }
                 }
             }
             followHandler.postDelayed(this, 200)
