@@ -132,6 +132,8 @@ class MainActivity : Activity() {
     private val AUDIO_REQ = 77
     private val followHandler = Handler(Looper.getMainLooper())
     @Volatile private var lookOn = false
+    private var smCx = 0f
+    private var smH = 0f
     private lateinit var lookBtn: Button
 
     // layout mode
@@ -1295,7 +1297,7 @@ class MainActivity : Activity() {
         if (on) {
             if (ros == null) { toast("Run test first"); followOn = false; paintFollowBtn(); return }
             if (!vision.isEnabled("robot_ai")) { setRobotAi(true); paintVision() }
-            tgtStamp = 0
+            tgtStamp = 0; smCx = 0f; smH = 0f
             followHandler.removeCallbacks(followRunnable)
             followHandler.post(followRunnable)
             toast("Follow on (person/cat/dog)")
@@ -1310,12 +1312,25 @@ class MainActivity : Activity() {
             if (!followOn) return
             if (ros != null) {
                 val age = System.currentTimeMillis() - tgtStamp
-                if (age < 1200) {
-                    val cx = tgtCx - 0.5f
-                    val turn = (-cx * 1.4f).coerceIn(-0.6f, 0.6f).toDouble()
-                    val fwd = when { tgtH < 0.50f -> 0.12; tgtH > 0.75f -> -0.08; else -> 0.0 }
+                if (age < 1500) {
+                    // smooth the detector signal (it updates only ~1.6x/s and jumps around)
+                    smCx += 0.45f * ((tgtCx - 0.5f) - smCx)
+                    smH += 0.45f * (tgtH - smH)
+                    val absCx = abs(smCx)
+                    // turn-first: re-centre by rotating, and only drive forward once roughly centred,
+                    // so the dead wheel can't throw us off course during a big turn
+                    val turn = if (absCx > 0.08f) (-smCx * 1.2f).coerceIn(-0.5f, 0.5f).toDouble() else 0.0
+                    val centred = absCx < 0.16f
+                    val fwd = if (!centred) 0.0 else when {
+                        smH < 0.45f -> 0.11
+                        smH > 0.72f -> -0.07
+                        else -> 0.0
+                    }
                     robotControl.drive(fwd, turn)
-                    telSafety?.apply { text = if (tofGated) "Follow · obstacle" else "Following $followTarget"; setTextColor(if (tofGated) BAD else OK) }
+                    telSafety?.apply {
+                        text = when { tofGated -> "Follow · obstacle"; !centred -> "Follow · aiming"; fwd > 0 -> "Follow · closing"; fwd < 0 -> "Follow · backing"; else -> "Follow · holding" }
+                        setTextColor(if (tofGated) BAD else OK)
+                    }
                 } else {
                     pub?.stop()
                     telSafety?.apply { text = "Follow · no target"; setTextColor(MUTED) }
