@@ -131,6 +131,8 @@ class MainActivity : Activity() {
     private var voice: VoiceController? = null
     private val AUDIO_REQ = 77
     private val followHandler = Handler(Looper.getMainLooper())
+    @Volatile private var lookOn = false
+    private lateinit var lookBtn: Button
 
     // layout mode
     private val phone by lazy { resources.configuration.smallestScreenWidthDp < 600 }
@@ -243,6 +245,7 @@ class MainActivity : Activity() {
         pub?.stop()
         cancelDock()
         if (followOn) setFollow(false)
+        if (lookOn) { lookOn = false }
         voice?.stop()
     }
 
@@ -518,7 +521,8 @@ class MainActivity : Activity() {
         val stopBtn = btn("STOP", STOP, Color.WHITE, 20f) { stopAll() }
         followBtn = btn("Follow", PANEL, TX) { setFollow(!followOn) }
         voiceBtn = btn("Voice", PANEL, TX) { toggleVoice() }
-        paintFollowBtn(); paintVoiceBtn()
+        lookBtn = btn("Look around", PANEL, TX) { setLook(!lookOn) }
+        paintFollowBtn(); paintVoiceBtn(); paintLookBtn()
 
         when {
             compact -> {
@@ -530,9 +534,10 @@ class MainActivity : Activity() {
                 listOf(photoBtn, nightBtn, dockBtn, wheelBtn).forEach { actions.addView(it, lp(0, dp(44), 1f)) }
                 left.addView(actions, lp(MATCH, WRAP))
                 val actions2 = row(6)
-                actions2.addView(followBtn, lp(0, dp(46), 1.4f))
+                actions2.addView(followBtn, lp(0, dp(46), 1.3f))
                 actions2.addView(voiceBtn, lp(0, dp(46), 1f))
-                actions2.addView(stopBtn, lp(0, dp(46), 1.4f))
+                actions2.addView(lookBtn, lp(0, dp(46), 1.3f))
+                actions2.addView(stopBtn, lp(0, dp(46), 1.3f))
                 left.addView(actions2, lp(MATCH, WRAP))
                 body.addView(left, lp(0, MATCH, 1f))
                 body.addView(ScrollView(this).apply { isFillViewport = true; addView(card) }, lp(dp(js + 40), MATCH))
@@ -552,6 +557,7 @@ class MainActivity : Activity() {
                 val actions2 = row(8)
                 actions2.addView(followBtn, lp(0, dp(52), 1f))
                 actions2.addView(voiceBtn, lp(0, dp(52), 1f))
+                actions2.addView(lookBtn, lp(0, dp(52), 1f))
                 v.addView(actions2, lp(MATCH, WRAP))
                 v.addView(stopBtn, lp(MATCH, dp(64)))
                 return ScrollView(this).apply { isFillViewport = true; addView(v) }
@@ -576,6 +582,9 @@ class MainActivity : Activity() {
                 g3.addView(followBtn, lp(0, dp(56), 1f))
                 g3.addView(voiceBtn, lp(0, dp(56), 1f))
                 right.addView(g3, lp(MATCH, WRAP))
+                val g4 = row(10)
+                g4.addView(lookBtn, lp(0, dp(56), 1f))
+                right.addView(g4, lp(MATCH, WRAP))
                 right.addView(View(this), lp(MATCH, 0, 1f))
                 right.addView(stopBtn, lp(MATCH, dp(76)))
                 val rs = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false }
@@ -1229,6 +1238,7 @@ class MainActivity : Activity() {
 
     private fun onJoystick(x: Float, y: Float) {
         if (followOn) setFollow(false)
+        if (lookOn) setLook(false)
         val sp = speeds[speedIdx]
         val forward = y * sp
         val turn = -x * sp * 4
@@ -1268,6 +1278,7 @@ class MainActivity : Activity() {
         if (::joystick.isInitialized) joystick.release()
         pub?.stop()
         cancelDock()
+        if (lookOn) { lookOn = false; paintLookBtn() }
         val r = ros
         if (r != null) pool.execute {
             for (srv in listOf("/NavPathNode/nav_cancel", "/NavPathNode/nav_patrol_stop", "/CoreNode/nav_cancel")) {
@@ -1321,6 +1332,46 @@ class MainActivity : Activity() {
         followBtn.setTextColor(if (followOn) ACCENT else TX)
     }
 
+    // ---- Look around ----
+    /** Rotates in place in steps, pausing so the detector can scan each heading. */
+    private fun setLook(on: Boolean) {
+        if (on) {
+            if (ros == null) { toast("Run test first"); return }
+            if (followOn) setFollow(false)
+            lookOn = true; paintLookBtn()
+            pool.execute { lookLoop() }
+            toast("Looking around")
+        } else {
+            lookOn = false; paintLookBtn(); pub?.stop()
+        }
+    }
+
+    private fun lookLoop() {
+        try {
+            val steps = 10
+            for (i in 0 until steps) {
+                if (!lookOn) break
+                runOnUiThread { telSafety?.apply { text = "Look around ${i + 1}/$steps"; setTextColor(ACCENT) } }
+                val end = System.currentTimeMillis() + 1000   // turn in place ~one step
+                while (lookOn && System.currentTimeMillis() < end) { pub?.drive(0.0, 0.5, 0.0); Thread.sleep(150) }
+                pub?.stop()
+                var d = 0
+                while (lookOn && d < 1500) { Thread.sleep(100); d += 100 }   // dwell to scan
+            }
+        } catch (_: InterruptedException) {
+        } finally {
+            pub?.stop()
+            runOnUiThread { lookOn = false; paintLookBtn() }
+        }
+    }
+
+    private fun paintLookBtn() {
+        if (!::lookBtn.isInitialized) return
+        lookBtn.text = if (lookOn) "Look: on" else "Look around"
+        lookBtn.background = rounded(if (lookOn) AMBER_BG else PANEL, 12)
+        lookBtn.setTextColor(if (lookOn) ACCENT else TX)
+    }
+
     // ---- Voice ----
     private fun paintVoiceBtn() {
         if (!::voiceBtn.isInitialized) return
@@ -1362,6 +1413,7 @@ class MainActivity : Activity() {
             has("dock", "dokk", "haza", "töltő", "tolto") -> toggleDock()
             has("fotó", "foto", "photo", "kép", "kep", "picture") -> savePhoto()
             has("éjjel", "ejjel", "night", "sötét", "sotet") -> toggleNight()
+            has("nézz körül", "nezz korul", "look around", "körülnéz", "korulnez", "scan") -> setLook(true)
             else -> { toast("Heard: $textRaw"); return }
         }
         toast("✓ $textRaw")
