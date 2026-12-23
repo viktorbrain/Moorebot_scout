@@ -1438,7 +1438,8 @@ class MainActivity : Activity() {
     }
 
     private fun startVoice() {
-        if (voice == null) voice = VoiceController(this, { t -> onVoice(t) }, { _ -> paintVoiceBtn() })
+        if (voice == null) voice = VoiceController(this, { t -> onVoice(t) }, { _ -> paintVoiceBtn() },
+            { msg -> runOnUiThread { if (!msg.startsWith("Listening") && !msg.startsWith("…")) toast(msg) } })
         if (voice?.available() != true) { toast("Speech recognition not available"); return }
         voice?.start()
         toast("Listening: stop / follow / kövess / dock / photo")
