@@ -107,9 +107,16 @@ Planned, not yet built:
 
 ## Security note
 
-The release signing key is committed in this repo for build convenience. That's fine for personal use,
-but if you harden a fork, replace it with your own key (ideally a GitHub Actions secret) so no one else
-can sign updates to your build.
+**Installing the app needs no key or password** — just download the APK from Releases and install it.
+
+For transparency: the release **signing key is committed in this repo** so GitHub builds are reproducible
+and updates install over each other. For a sideloaded hobby app the practical risk is low, but it does
+mean anyone could sign an APK with the same key. **Only install builds from this repo's official
+[Releases](../../releases) page.** If you fork this project, replace the key in `android/scout-release.jks`
+with your own (ideally stored as a GitHub Actions secret) so updates to your build can't be signed by anyone else.
+
+The robot's SSH login (`linaro`/`linaro`) and Wi-Fi Direct password (`r0123456`) are factory defaults that
+are already public knowledge — they are not secrets specific to you.
 
 ## How it works
 
