@@ -131,10 +131,16 @@ class MainActivity : Activity() {
     private var voice: VoiceController? = null
     private val AUDIO_REQ = 77
     private val followHandler = Handler(Looper.getMainLooper())
+    private val logBuf = java.util.ArrayDeque<String>()
+    private var logView: TextView? = null
+    private val logHandler = Handler(Looper.getMainLooper())
+    private var followLogAt = 0L
+    private val logFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     @Volatile private var lookOn = false
     private var smCx = 0f
     private var smH = 0f
-    private var followTargetH = 0.58f  // desired person box height; bigger = closer
+    private var followTargetH = 0.58f  // fallback box-height target (when ToF has no reading)
+    private var followTargetDist = 0.5f  // desired distance to target, metres (primary, from ToF)
     private lateinit var lookBtn: Button
 
     // layout mode
@@ -213,6 +219,7 @@ class MainActivity : Activity() {
         gyroSign = prefs.getFloat("gyroSign", 0f)
         showBoxes = prefs.getBoolean("showBoxes", true)
         followTargetH = prefs.getFloat("followTargetH", 0.58f)
+        followTargetDist = prefs.getFloat("followTargetDist", 0.5f)
         requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
@@ -239,11 +246,13 @@ class MainActivity : Activity() {
         super.onResume()
         isResumedNow = true
         startLoops()
+        logHandler.post(logTicker)
     }
 
     override fun onPause() {
         super.onPause()
         isResumedNow = false
+        logHandler.removeCallbacks(logTicker)
         generation.incrementAndGet()
         if (::joystick.isInitialized) joystick.release()
         pub?.stop()
@@ -355,6 +364,22 @@ class MainActivity : Activity() {
     private fun alive(g: Int) = isResumedNow && generation.get() == g
 
     private fun f2(v: Double) = String.format(Locale.US, "%.2f", v)
+
+    fun logln(m: String) {
+        val line = logFmt.format(Date()) + "  " + m
+        synchronized(logBuf) { logBuf.addLast(line); while (logBuf.size > 400) logBuf.removeFirst() }
+    }
+
+    private val logTicker = object : Runnable {
+        override fun run() {
+            if (!isResumedNow) return
+            if (diagView.visibility == View.VISIBLE) logView?.let { v ->
+                val txt = synchronized(logBuf) { logBuf.toList().takeLast(50).joinToString("\n") }
+                if (v.text.toString() != txt) v.text = txt
+            }
+            logHandler.postDelayed(this, 600)
+        }
+    }
 
     // ------------------------------------------------------------------ layout
     private fun buildRoot(): View {
@@ -780,6 +805,25 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ tools: wifi, schedules, self-test
     private fun buildTools(p: LinearLayout) {
+        // ---- event log ----
+        p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
+        p.addView(tv("EVENT LOG", 12f, MUTED, bold = true))
+        p.addView(tv("Live record of commands, follow decisions, ToF and detections. Copy it here to debug behaviour.", 12f, MUTED))
+        val lv = tv("", 11f, Color.parseColor("#C9CED6"), mono = true).apply {
+            background = rounded(FIELD, 12); setPadding(dp(10), dp(10), dp(10), dp(10)); setTextIsSelectable(true)
+        }
+        logView = lv
+        p.addView(ScrollView(this).apply { addView(lv) }, lp(MATCH, dp(170)))
+        val lr = row(8)
+        lr.addView(btn("Copy log", BTN, TX) {
+            val txt = synchronized(logBuf) { logBuf.toList().joinToString("\n") }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Scout log", txt))
+            toast("Log copied")
+        }, lp(0, dp(44), 1f))
+        lr.addView(btn("Clear", BTN, TX) { synchronized(logBuf) { logBuf.clear() }; lv.text = "" }, lp(0, dp(44), 1f))
+        p.addView(lr, lp(MATCH, WRAP))
+
         // ---- onboard vision (runs on the robot's own processor)
         p.addView(divider(), lp(MATCH, dp(1)).apply { topMargin = dp(8) })
         p.addView(tv("ONBOARD VISION", 12f, MUTED, bold = true))
@@ -1090,6 +1134,7 @@ class MainActivity : Activity() {
                     fillTopics(si)
                     setStatus(true, "Connected · local")
                 }
+                logln("CONNECTED $ip  nodes=${si.nodes.size} topics=${si.topics.size}")
                 val tt = twistTopic(si)
                 try {
                     pub?.ensure(ip, tt)
@@ -1290,6 +1335,7 @@ class MainActivity : Activity() {
                 try { r.callService(srv, ByteArray(0), 3000) } catch (_: Exception) {}
             }
         }
+        logln("STOP (all)")
         toast("Stopped")
     }
 
@@ -1303,10 +1349,12 @@ class MainActivity : Activity() {
             tgtStamp = 0; smCx = 0f; smH = 0f
             followHandler.removeCallbacks(followRunnable)
             followHandler.post(followRunnable)
+            logln("FOLLOW on")
             toast("Follow on (person/cat/dog)")
         } else {
             followHandler.removeCallbacks(followRunnable)
             pub?.stop()
+            logln("FOLLOW off")
         }
     }
 
@@ -1324,15 +1372,32 @@ class MainActivity : Activity() {
                     // so the dead wheel can't throw us off course during a big turn
                     val turn = if (absCx > 0.08f) (-smCx * 1.2f).coerceIn(-0.5f, 0.5f).toDouble() else 0.0
                     val centred = absCx < 0.16f
-                    val band = 0.13f
-                    val fwd = if (!centred) 0.0 else when {
-                        smH < followTargetH - band -> 0.11
-                        smH > followTargetH + band -> -0.06   // gentler backward, so it doesn't bounce
-                        else -> 0.0
+                    val d = tofM
+                    val useTof = !d.isNaN() && d in 0.08f..3.0f
+                    val fwd = if (!centred) 0.0 else if (useTof) {
+                        when {
+                            d > followTargetDist + 0.12f -> 0.11   // too far: approach
+                            d < followTargetDist - 0.10f -> -0.06   // too close: ease back
+                            else -> 0.0
+                        }
+                    } else {
+                        // no ToF echo (target still far): use box height as a rough cue
+                        when { smH < 0.42f -> 0.11; smH > 0.74f -> -0.05; else -> 0.0 }
                     }
                     robotControl.drive(fwd, turn)
+                    val tnow = System.currentTimeMillis()
+                    if (tnow - followLogAt > 400) {
+                        followLogAt = tnow
+                        logln(String.format(Locale.US, "FOLLOW cx=%+.2f tof=%s h=%.2f -> fwd=%.2f turn=%+.2f", smCx, if (useTof) String.format(Locale.US, "%.2f", d) else "--", smH, fwd, turn))
+                    }
                     telSafety?.apply {
-                        text = when { tofGated -> "Follow · obstacle"; !centred -> "Follow · aiming"; fwd > 0 -> "Follow · closing"; fwd < 0 -> "Follow · backing"; else -> "Follow · holding" }
+                        text = when {
+                            tofGated -> "Follow · obstacle"
+                            !centred -> "Follow · aiming"
+                            fwd > 0 -> "Follow · closing" + (if (useTof) String.format(Locale.US, " %.2fm", d) else "")
+                            fwd < 0 -> "Follow · backing"
+                            else -> "Follow · holding" + (if (useTof) String.format(Locale.US, " %.2fm", d) else "")
+                        }
                         setTextColor(if (tofGated) BAD else OK)
                     }
                 } else {
@@ -1353,29 +1418,29 @@ class MainActivity : Activity() {
 
     private fun showFollowSettings() {
         val p = col(10).apply { setPadding(dp(20), dp(14), dp(20), dp(4)) }
-        p.addView(tv("Follow distance", 15f, TX, bold = true))
+        p.addView(tv("Follow distance (uses the front sensor)", 15f, TX, bold = true))
         val lbl = tv("", 13f, MUTED)
-        fun desc(h: Float) = when { h >= 0.68f -> "Close (~0.5 m)"; h >= 0.52f -> "Medium (~1 m)"; h >= 0.42f -> "Far (~1.5 m)"; else -> "Very far" }
-        lbl.text = desc(followTargetH)
+        fun desc() = String.format(Locale.US, "Keep ~%.2f m from the target", followTargetDist)
+        lbl.text = desc()
         p.addView(lbl)
         val bar = android.widget.SeekBar(this).apply {
             max = 100
-            progress = (((followTargetH - 0.35f) / (0.78f - 0.35f)) * 100).toInt().coerceIn(0, 100)
+            progress = (((followTargetDist - 0.30f) / (1.20f - 0.30f)) * 100).toInt().coerceIn(0, 100)
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: android.widget.SeekBar, v: Int, u: Boolean) {
-                    followTargetH = 0.35f + (v / 100f) * (0.78f - 0.35f)
-                    lbl.text = desc(followTargetH)
+                    followTargetDist = 0.30f + (v / 100f) * (1.20f - 0.30f)
+                    lbl.text = desc()
                 }
                 override fun onStartTrackingTouch(sb: android.widget.SeekBar) {}
                 override fun onStopTrackingTouch(sb: android.widget.SeekBar) {}
             })
         }
         p.addView(bar, lp(MATCH, WRAP))
-        p.addView(tv("Left = follow from farther, right = closer. Long-press Follow to reach this again.", 12f, MUTED))
+        p.addView(tv("Left = closer, right = farther. Long-press Follow to reach this again.", 12f, MUTED))
         AlertDialog.Builder(this)
             .setTitle("Follow settings")
             .setView(p)
-            .setPositiveButton("Done") { _, _ -> prefs.edit().putFloat("followTargetH", followTargetH).apply() }
+            .setPositiveButton("Done") { _, _ -> prefs.edit().putFloat("followTargetDist", followTargetDist).apply() }
             .show()
     }
 
@@ -1387,6 +1452,7 @@ class MainActivity : Activity() {
             if (followOn) setFollow(false)
             lookOn = true; paintLookBtn()
             pool.execute { lookLoop() }
+            logln("LOOK around start")
             toast("Looking around")
         } else {
             lookOn = false; paintLookBtn(); pub?.stop()
@@ -1462,8 +1528,9 @@ class MainActivity : Activity() {
             has("fotó", "foto", "photo", "kép", "kep", "picture") -> savePhoto()
             has("éjjel", "ejjel", "night", "sötét", "sotet") -> toggleNight()
             has("nézz körül", "nezz korul", "look around", "körülnéz", "korulnez", "scan") -> setLook(true)
-            else -> { toast("Heard: $textRaw"); return }
+            else -> { logln("VOICE heard (no match): $textRaw"); toast("Heard: $textRaw"); return }
         }
+        logln("VOICE command: $textRaw")
         toast("✓ $textRaw")
     }
 
