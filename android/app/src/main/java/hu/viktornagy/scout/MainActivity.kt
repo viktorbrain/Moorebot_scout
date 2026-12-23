@@ -142,6 +142,12 @@ class MainActivity : Activity() {
     private var followSize = 0.60f  // desired person box height (bigger = closer); ToF points at the floor so box size is the reliable distance cue
     @Volatile private var smTof = Float.NaN
     private var lastSeenSide = 1f
+    @Volatile private var comeOn = false
+    private var comeStart = 0L
+    private var arrivedCount = 0
+    private lateinit var comeBtn: Button
+    private lateinit var listenBtn: Button
+    private var listener: AudioListener? = null
     private lateinit var lookBtn: Button
 
     // layout mode
@@ -259,6 +265,8 @@ class MainActivity : Activity() {
         cancelDock()
         if (followOn) setFollow(false)
         if (lookOn) { lookOn = false }
+        if (comeOn) { comeOn = false; followHandler.removeCallbacks(comeRunnable) }
+        listener?.stop(); listener = null
         voice?.stop()
     }
 
@@ -550,45 +558,43 @@ class MainActivity : Activity() {
         val stopBtn = btn("STOP", STOP, Color.WHITE, 20f) { stopAll() }
         followBtn = btn("Follow", PANEL, TX) { setFollow(!followOn) }
         followBtn.setOnLongClickListener { showFollowSettings(); true }
+        comeBtn = btn("Come to me", PANEL, TX) { setCome(!comeOn) }
         voiceBtn = btn("Voice", PANEL, TX) { toggleVoice() }
         lookBtn = btn("Look around", PANEL, TX) { setLook(!lookOn) }
-        paintFollowBtn(); paintVoiceBtn(); paintLookBtn()
+        listenBtn = btn("Listen", PANEL, TX) { toggleListen() }
+        paintFollowBtn(); paintVoiceBtn(); paintLookBtn(); paintComeBtn(); paintListenBtn()
+
+        fun bar(btns: List<Button>, hdp: Int): HorizontalScrollView {
+            val r = row(8)
+            btns.forEach { r.addView(it, lp(dp(106), dp(hdp))) }
+            return HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(r) }
+        }
+        val modeBtns = listOf(followBtn, comeBtn, lookBtn, voiceBtn)
+        val toolBtns = listOf(photoBtn, nightBtn, dockBtn, wheelBtn, listenBtn)
 
         when {
             compact -> {
-                // phone landscape: camera + actions on the left, joystick on the right
                 val body = row(10).apply { gravity = Gravity.NO_GRAVITY }
                 val left = col(8)
                 left.addView(cam, lp(MATCH, 0, 1f))
-                val actions = row(6)
-                listOf(photoBtn, nightBtn, dockBtn, wheelBtn).forEach { actions.addView(it, lp(0, dp(44), 1f)) }
-                left.addView(actions, lp(MATCH, WRAP))
-                val actions2 = row(6)
-                actions2.addView(followBtn, lp(0, dp(46), 1.3f))
-                actions2.addView(voiceBtn, lp(0, dp(46), 1f))
-                actions2.addView(lookBtn, lp(0, dp(46), 1.3f))
-                actions2.addView(stopBtn, lp(0, dp(46), 1.3f))
-                left.addView(actions2, lp(MATCH, WRAP))
+                left.addView(bar(modeBtns, 44), lp(MATCH, WRAP))
+                left.addView(bar(toolBtns, 44), lp(MATCH, WRAP))
                 body.addView(left, lp(0, MATCH, 1f))
-                body.addView(ScrollView(this).apply { isFillViewport = true; addView(card) }, lp(dp(js + 40), MATCH))
+                val rc = col(8)
+                rc.addView(ScrollView(this).apply { isFillViewport = true; addView(card) }, lp(MATCH, 0, 1f))
+                rc.addView(stopBtn, lp(MATCH, dp(52)))
+                body.addView(rc, lp(dp(js + 40), MATCH))
                 v.addView(body, lp(MATCH, 0, 1f))
                 return v
             }
             phone -> {
-                // phone portrait: one scrolling column
                 val camH = ((resources.configuration.screenWidthDp - 2 * pad) * 9) / 16
                 v.addView(cam, lp(MATCH, dp(camH)))
                 v.addView(teleA, lp(MATCH, WRAP))
                 v.addView(teleB, lp(MATCH, WRAP))
                 v.addView(card, lp(MATCH, WRAP))
-                val actions = row(8)
-                listOf(photoBtn, nightBtn, dockBtn, wheelBtn).forEach { actions.addView(it, lp(0, dp(50), 1f)) }
-                v.addView(actions, lp(MATCH, WRAP))
-                val actions2 = row(8)
-                actions2.addView(followBtn, lp(0, dp(52), 1f))
-                actions2.addView(voiceBtn, lp(0, dp(52), 1f))
-                actions2.addView(lookBtn, lp(0, dp(52), 1f))
-                v.addView(actions2, lp(MATCH, WRAP))
+                v.addView(bar(modeBtns, 50), lp(MATCH, WRAP))
+                v.addView(bar(toolBtns, 50), lp(MATCH, WRAP))
                 v.addView(stopBtn, lp(MATCH, dp(64)))
                 return ScrollView(this).apply { isFillViewport = true; addView(v) }
             }
@@ -600,21 +606,8 @@ class MainActivity : Activity() {
                 body.addView(left, lp(0, MATCH, 1f))
                 val right = col(12)
                 right.addView(card, lp(MATCH, WRAP))
-                val g1 = row(10)
-                g1.addView(photoBtn, lp(0, dp(56), 1f))
-                g1.addView(wheelBtn, lp(0, dp(56), 1f))
-                right.addView(g1, lp(MATCH, WRAP))
-                val g2 = row(10)
-                g2.addView(nightBtn, lp(0, dp(56), 1f))
-                g2.addView(dockBtn, lp(0, dp(56), 1f))
-                right.addView(g2, lp(MATCH, WRAP))
-                val g3 = row(10)
-                g3.addView(followBtn, lp(0, dp(56), 1f))
-                g3.addView(voiceBtn, lp(0, dp(56), 1f))
-                right.addView(g3, lp(MATCH, WRAP))
-                val g4 = row(10)
-                g4.addView(lookBtn, lp(0, dp(56), 1f))
-                right.addView(g4, lp(MATCH, WRAP))
+                right.addView(bar(modeBtns, 56), lp(MATCH, WRAP))
+                right.addView(bar(toolBtns, 56), lp(MATCH, WRAP))
                 right.addView(View(this), lp(MATCH, 0, 1f))
                 right.addView(stopBtn, lp(MATCH, dp(76)))
                 val rs = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false }
@@ -1289,6 +1282,7 @@ class MainActivity : Activity() {
     private fun onJoystick(x: Float, y: Float) {
         if (followOn) setFollow(false)
         if (lookOn) setLook(false)
+        if (comeOn) setCome(false)
         val sp = speeds[speedIdx]
         val forward = y * sp
         val turn = -x * sp * 4
@@ -1329,6 +1323,7 @@ class MainActivity : Activity() {
         pub?.stop()
         cancelDock()
         if (lookOn) { lookOn = false; paintLookBtn() }
+        if (comeOn) { comeOn = false; followHandler.removeCallbacks(comeRunnable); paintComeBtn() }
         val r = ros
         if (r != null) pool.execute {
             for (srv in listOf("/NavPathNode/nav_cancel", "/NavPathNode/nav_patrol_stop", "/CoreNode/nav_cancel")) {
@@ -1346,6 +1341,7 @@ class MainActivity : Activity() {
         if (on) {
             if (ros == null) { toast("Run test first"); followOn = false; paintFollowBtn(); return }
             if (!vision.isEnabled("robot_ai")) { setRobotAi(true); paintVision() }
+            if (comeOn) setCome(false)
             tgtStamp = 0; smCx = 0f; smH = 0f
             followHandler.removeCallbacks(followRunnable)
             followHandler.post(followRunnable)
@@ -1453,12 +1449,98 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ---- Come to me ----
+    private fun setCome(on: Boolean) {
+        comeOn = on
+        paintComeBtn()
+        if (on) {
+            if (ros == null) { toast("Run test first"); comeOn = false; paintComeBtn(); return }
+            if (followOn) setFollow(false)
+            if (lookOn) setLook(false)
+            if (!vision.isEnabled("robot_ai")) { setRobotAi(true); paintVision() }
+            smCx = 0f; smH = 0f; arrivedCount = 0; comeStart = System.currentTimeMillis(); tgtStamp = 0
+            followHandler.removeCallbacks(comeRunnable)
+            followHandler.post(comeRunnable)
+            logln("COME to me start")
+            toast("Come to me: searching")
+        } else {
+            followHandler.removeCallbacks(comeRunnable)
+            pub?.stop()
+            logln("COME off")
+        }
+    }
+
+    private val comeRunnable = object : Runnable {
+        override fun run() {
+            if (!comeOn) return
+            val now = System.currentTimeMillis()
+            val age = now - tgtStamp
+            if (age < 1200) {
+                smCx += 0.45f * ((tgtCx - 0.5f) - smCx)
+                smH += 0.45f * (tgtH - smH)
+                lastSeenSide = if (smCx >= 0f) 1f else -1f
+                val absCx = abs(smCx)
+                val turn = if (absCx > 0.06f) {
+                    val mag = (absCx * 1.9f).coerceIn(0.22f, 0.6f)
+                    (if (smCx > 0f) -mag else mag).toDouble()
+                } else 0.0
+                val close = smH >= followSize - 0.04f
+                if (close) arrivedCount++ else arrivedCount = 0
+                if (arrivedCount >= 5) {
+                    pub?.stop(); comeOn = false; paintComeBtn()
+                    telSafety?.apply { text = "Arrived"; setTextColor(OK) }
+                    logln("COME arrived h=" + String.format(Locale.US, "%.2f", smH))
+                    toast("Arrived")
+                    return
+                }
+                val slow = (1f - (absCx * 1.8f).coerceIn(0f, 0.8f))
+                robotControl.drive(if (close) 0.0 else (0.12 * slow), turn)
+                telSafety?.apply { text = "Come \u00b7 approaching"; setTextColor(OK) }
+            } else if (now - comeStart < 25000) {
+                robotControl.drive(0.0, 0.35)
+                telSafety?.apply { text = "Come \u00b7 searching"; setTextColor(ACCENT) }
+            } else {
+                pub?.stop(); comeOn = false; paintComeBtn()
+                telSafety?.apply { text = "Come \u00b7 no one found"; setTextColor(MUTED) }
+                logln("COME timeout"); toast("No one found")
+                return
+            }
+            followHandler.postDelayed(this, 200)
+        }
+    }
+
+    private fun paintComeBtn() {
+        if (!::comeBtn.isInitialized) return
+        comeBtn.text = if (comeOn) "Coming\u2026" else "Come to me"
+        comeBtn.background = rounded(if (comeOn) AMBER_BG else PANEL, 12)
+        comeBtn.setTextColor(if (comeOn) ACCENT else TX)
+    }
+
+    // ---- Listen (robot mic) ----
+    private fun toggleListen() {
+        if (listener != null) { listener?.stop(); listener = null; paintListenBtn(); logln("LISTEN off"); return }
+        val r = ros ?: run { toast("Run test first"); return }
+        val t = topic("/CoreNode/aac") ?: run { toast("No audio topic on this robot"); return }
+        listener = AudioListener({ r.subscribe(t) }, { m -> runOnUiThread { toast(m); logln("LISTEN: $m") } })
+        listener?.start()
+        paintListenBtn(); logln("LISTEN on"); toast("Listening to the robot")
+    }
+
+    private fun paintListenBtn() {
+        if (!::listenBtn.isInitialized) return
+        val on = listener != null
+        listenBtn.text = if (on) "Listen: on" else "Listen"
+        listenBtn.background = rounded(if (on) AMBER_BG else PANEL, 12)
+        listenBtn.setTextColor(if (on) ACCENT else TX)
+    }
+
     // ---- Look around ----
     /** Rotates in place in steps, pausing so the detector can scan each heading. */
     private fun setLook(on: Boolean) {
         if (on) {
             if (ros == null) { toast("Run test first"); return }
             if (followOn) setFollow(false)
+            if (comeOn) setCome(false)
             lookOn = true; paintLookBtn()
             pool.execute { lookLoop() }
             logln("LOOK around start")
