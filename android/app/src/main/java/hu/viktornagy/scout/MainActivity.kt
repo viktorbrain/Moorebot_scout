@@ -134,6 +134,7 @@ class MainActivity : Activity() {
     @Volatile private var lookOn = false
     private var smCx = 0f
     private var smH = 0f
+    private var followTargetH = 0.58f  // desired person box height; bigger = closer
     private lateinit var lookBtn: Button
 
     // layout mode
@@ -211,6 +212,7 @@ class MainActivity : Activity() {
         assist = prefs.getBoolean("assist", false)
         gyroSign = prefs.getFloat("gyroSign", 0f)
         showBoxes = prefs.getBoolean("showBoxes", true)
+        followTargetH = prefs.getFloat("followTargetH", 0.58f)
         requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
@@ -522,6 +524,7 @@ class MainActivity : Activity() {
         paintWheelBtn()
         val stopBtn = btn("STOP", STOP, Color.WHITE, 20f) { stopAll() }
         followBtn = btn("Follow", PANEL, TX) { setFollow(!followOn) }
+        followBtn.setOnLongClickListener { showFollowSettings(); true }
         voiceBtn = btn("Voice", PANEL, TX) { toggleVoice() }
         lookBtn = btn("Look around", PANEL, TX) { setLook(!lookOn) }
         paintFollowBtn(); paintVoiceBtn(); paintLookBtn()
@@ -1321,9 +1324,10 @@ class MainActivity : Activity() {
                     // so the dead wheel can't throw us off course during a big turn
                     val turn = if (absCx > 0.08f) (-smCx * 1.2f).coerceIn(-0.5f, 0.5f).toDouble() else 0.0
                     val centred = absCx < 0.16f
+                    val band = 0.13f
                     val fwd = if (!centred) 0.0 else when {
-                        smH < 0.45f -> 0.11
-                        smH > 0.72f -> -0.07
+                        smH < followTargetH - band -> 0.11
+                        smH > followTargetH + band -> -0.06   // gentler backward, so it doesn't bounce
                         else -> 0.0
                     }
                     robotControl.drive(fwd, turn)
@@ -1345,6 +1349,34 @@ class MainActivity : Activity() {
         followBtn.text = if (followOn) "Follow: on" else "Follow"
         followBtn.background = rounded(if (followOn) AMBER_BG else PANEL, 12)
         followBtn.setTextColor(if (followOn) ACCENT else TX)
+    }
+
+    private fun showFollowSettings() {
+        val p = col(10).apply { setPadding(dp(20), dp(14), dp(20), dp(4)) }
+        p.addView(tv("Follow distance", 15f, TX, bold = true))
+        val lbl = tv("", 13f, MUTED)
+        fun desc(h: Float) = when { h >= 0.68f -> "Close (~0.5 m)"; h >= 0.52f -> "Medium (~1 m)"; h >= 0.42f -> "Far (~1.5 m)"; else -> "Very far" }
+        lbl.text = desc(followTargetH)
+        p.addView(lbl)
+        val bar = android.widget.SeekBar(this).apply {
+            max = 100
+            progress = (((followTargetH - 0.35f) / (0.78f - 0.35f)) * 100).toInt().coerceIn(0, 100)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar, v: Int, u: Boolean) {
+                    followTargetH = 0.35f + (v / 100f) * (0.78f - 0.35f)
+                    lbl.text = desc(followTargetH)
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar) {}
+            })
+        }
+        p.addView(bar, lp(MATCH, WRAP))
+        p.addView(tv("Left = follow from farther, right = closer. Long-press Follow to reach this again.", 12f, MUTED))
+        AlertDialog.Builder(this)
+            .setTitle("Follow settings")
+            .setView(p)
+            .setPositiveButton("Done") { _, _ -> prefs.edit().putFloat("followTargetH", followTargetH).apply() }
+            .show()
     }
 
     // ---- Look around ----
