@@ -23,6 +23,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -173,7 +174,17 @@ class MainActivity : Activity() {
     private var telTurn: TextView? = null
     private var telOut: TextView? = null
     private var telSafety: TextView? = null
-    private lateinit var joystick: Joystick
+    private var driveMode = 0  // 0 = 6-way dual, 1 = classic, 2 = nudge buttons
+    private var stickSize = 180
+    private var classicStick: Joystick? = null
+    private var moveStick: Joystick? = null
+    private var turnStick: Joystick? = null
+    private var moveFwd = 0.0
+    private var moveSide = 0.0
+    private var turnCmd = 0.0
+    private lateinit var driveControls: FrameLayout
+    private val modeSelButtons = ArrayList<Button>()
+    private var holdRunnable: Runnable? = null
     private val speedButtons = ArrayList<Button>()
     private lateinit var nightBtn: Button
     private lateinit var dockBtn: Button
@@ -226,6 +237,7 @@ class MainActivity : Activity() {
         gyroSign = prefs.getFloat("gyroSign", 0f)
         showBoxes = prefs.getBoolean("showBoxes", true)
         followSize = prefs.getFloat("followSize", 0.60f)
+        driveMode = prefs.getInt("driveMode", 0)
         requestedOrientation = if (phone) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BG
@@ -260,7 +272,7 @@ class MainActivity : Activity() {
         isResumedNow = false
         logHandler.removeCallbacks(logTicker)
         generation.incrementAndGet()
-        if (::joystick.isInitialized) joystick.release()
+        releaseSticks()
         pub?.stop()
         cancelDock()
         if (followOn) setFollow(false)
@@ -441,7 +453,7 @@ class MainActivity : Activity() {
         navDrive.setTextColor(if (drive) ACCENT else MUTED)
         navDiag.background = rounded(if (!drive) BTN else RAIL, 14)
         navDiag.setTextColor(if (!drive) ACCENT else MUTED)
-        if (!drive && ::joystick.isInitialized) joystick.release()
+        if (!drive) releaseSticks()
     }
 
     private fun buildCamera(): FrameLayout {
@@ -530,13 +542,23 @@ class MainActivity : Activity() {
             lab.addView(tv("hold to move", 12f, TX, mono = true))
             card.addView(lab, lp(MATCH, WRAP))
         }
-        joystick = Joystick(this, { x, y -> onJoystick(x, y) }, { onJoystickRelease() })
         val js = when {
             compact -> minOf(170, resources.configuration.screenHeightDp - 150)
             phone -> minOf(250, resources.configuration.screenWidthDp - 90)
             else -> 200
         }
-        card.addView(joystick, lp(dp(js), dp(js)))
+        stickSize = js
+        val modeSel = row(4).apply { background = rounded(BG, 12); setPadding(dp(4), dp(4), dp(4), dp(4)) }
+        modeSelButtons.clear()
+        listOf("6-way", "Classic", "Nudge").forEachIndexed { i, n ->
+            val b = btn(n, BG, TX, 12f) { driveMode = i; prefs.edit().putInt("driveMode", i).apply(); paintModeSel(); renderDriveControls() }
+            modeSelButtons.add(b)
+            modeSel.addView(b, lp(0, dp(34), 1f))
+        }
+        card.addView(modeSel, lp(MATCH, WRAP))
+        driveControls = FrameLayout(this)
+        card.addView(driveControls, lp(MATCH, WRAP))
+        paintModeSel(); renderDriveControls()
         val seg = row(4).apply {
             background = rounded(BG, 12)
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -616,6 +638,114 @@ class MainActivity : Activity() {
                 v.addView(body, lp(MATCH, 0, 1f))
                 return v
             }
+        }
+    }
+
+    private fun cancelAutoModes() {
+        if (followOn) setFollow(false)
+        if (lookOn) setLook(false)
+        if (comeOn) setCome(false)
+    }
+
+    private fun releaseSticks() {
+        classicStick?.release(); moveStick?.release(); turnStick?.release(); stopHoldInternal()
+    }
+
+    private fun paintModeSel() {
+        modeSelButtons.forEachIndexed { i, b ->
+            val on = i == driveMode
+            b.background = rounded(if (on) ACCENT else BG, 9)
+            b.setTextColor(if (on) RAIL else Color.parseColor("#C9CED6"))
+        }
+    }
+
+    private fun renderDriveControls() {
+        if (!::driveControls.isInitialized) return
+        releaseSticks()
+        driveControls.removeAllViews()
+        classicStick = null; moveStick = null; turnStick = null
+        when (driveMode) {
+            1 -> {
+                val st = Joystick(this, { x, y -> onJoystick(x, y) }, { onJoystickRelease() })
+                classicStick = st
+                driveControls.addView(st, FrameLayout.LayoutParams(dp(stickSize), dp(stickSize), Gravity.CENTER))
+            }
+            2 -> driveControls.addView(buildNudgePad(), FrameLayout.LayoutParams(MATCH, WRAP))
+            else -> {
+                val h = minOf(stickSize, 160)
+                val rowc = row(12)
+                val mv = Joystick(this, { x, y -> onMoveStick(x, y) }, { onMoveStickRelease() })
+                val tn = Joystick(this, { x, y -> onTurnStick(x, y) }, { onTurnStickRelease() })
+                moveStick = mv; turnStick = tn
+                val lc = col(4); lc.addView(mv, lp(MATCH, dp(h))); lc.addView(tv("move", 11f, MUTED).apply { gravity = Gravity.CENTER_HORIZONTAL }, lp(MATCH, WRAP))
+                val rc = col(4); rc.addView(tn, lp(MATCH, dp(h))); rc.addView(tv("turn", 11f, MUTED).apply { gravity = Gravity.CENTER_HORIZONTAL }, lp(MATCH, WRAP))
+                rowc.addView(lc, lp(0, WRAP, 1f)); rowc.addView(rc, lp(0, WRAP, 1f))
+                driveControls.addView(rowc, FrameLayout.LayoutParams(MATCH, WRAP))
+            }
+        }
+    }
+
+    private fun buildNudgePad(): View {
+        val pad = col(8).apply { setPadding(0, dp(6), 0, dp(6)) }
+        fun cell(label: String, fdir: Int, sdir: Int, tdir: Int): View {
+            val b = btn(label, PANEL, TX, 20f) {}
+            b.setOnTouchListener { _, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { cancelAutoModes(); startHold(fdir, sdir, tdir); true }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { stopHold(); true }
+                    else -> false
+                }
+            }
+            return b
+        }
+        fun blank(): View = View(this)
+        val rows = listOf(
+            listOf(cell("↶", 0, 0, 1), cell("↑", 1, 0, 0), cell("↷", 0, 0, -1)),
+            listOf(cell("←", 0, -1, 0), blank(), cell("→", 0, 1, 0)),
+            listOf(blank(), cell("↓", -1, 0, 0), blank())
+        )
+        rows.forEach { r ->
+            val rr = row(8)
+            r.forEach { rr.addView(it, lp(0, dp(54), 1f)) }
+            pad.addView(rr, lp(MATCH, WRAP))
+        }
+        return pad
+    }
+
+    private fun startHold(fdir: Int, sdir: Int, tdir: Int) {
+        stopHoldInternal()
+        val r = object : Runnable {
+            override fun run() {
+                val sp = speeds[speedIdx]
+                val t = (tdir * sp * 3).coerceIn(-0.6, 0.6)
+                robotControl.drive(fdir * sp, t, sdir * sp)
+                telLin?.text = f2(fdir * sp); telTurn?.text = f2(t)
+                ui.postDelayed(this, 150)
+            }
+        }
+        holdRunnable = r; ui.post(r)
+    }
+
+    private fun stopHold() { stopHoldInternal(); pub?.stop(); telLin?.text = "0.00"; telTurn?.text = "0.00" }
+    private fun stopHoldInternal() { holdRunnable?.let { ui.removeCallbacks(it) }; holdRunnable = null }
+
+    private fun onMoveStick(x: Float, y: Float) {
+        cancelAutoModes(); val sp = speeds[speedIdx]
+        moveFwd = (y * sp).toDouble(); moveSide = (x * sp).toDouble(); sendDual()
+    }
+    private fun onMoveStickRelease() { moveFwd = 0.0; moveSide = 0.0; sendDual() }
+    private fun onTurnStick(x: Float, y: Float) {
+        cancelAutoModes(); val sp = speeds[speedIdx]
+        turnCmd = (-x * sp * 4).toDouble().coerceIn(-0.6, 0.6); sendDual()
+    }
+    private fun onTurnStickRelease() { turnCmd = 0.0; sendDual() }
+    private fun sendDual() {
+        if (abs(moveFwd) < 0.001 && abs(moveSide) < 0.001 && abs(turnCmd) < 0.001) {
+            pub?.stop(); telLin?.text = "0.00"; telTurn?.text = "0.00"
+        } else {
+            robotControl.drive(moveFwd, turnCmd, moveSide)
+            telLin?.text = f2(moveFwd); telTurn?.text = f2(turnCmd)
+            telSafety?.apply { if (!tofGated) { text = "Driving"; setTextColor(OK) } }
         }
     }
 
@@ -1280,9 +1410,7 @@ class MainActivity : Activity() {
     }
 
     private fun onJoystick(x: Float, y: Float) {
-        if (followOn) setFollow(false)
-        if (lookOn) setLook(false)
-        if (comeOn) setCome(false)
+        cancelAutoModes()
         val sp = speeds[speedIdx]
         val forward = y * sp
         val turn = -x * sp * 4
@@ -1319,7 +1447,7 @@ class MainActivity : Activity() {
 
     /** STOP: stops our commands and cancels anything the robot is doing on its own. */
     private fun stopAll() {
-        if (::joystick.isInitialized) joystick.release()
+        releaseSticks()
         pub?.stop()
         cancelDock()
         if (lookOn) { lookOn = false; paintLookBtn() }
