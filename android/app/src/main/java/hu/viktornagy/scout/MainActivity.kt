@@ -2109,7 +2109,7 @@ class MainActivity : Activity() {
         if (dockSub != null) { cancelDock(); toast("Docking cancelled"); return }
         val r = ros ?: run { toast("Not connected"); return }
         val t = topic("/CoreNode/backing_up") ?: run { toast("This robot has no docking topic"); return }
-        joystick.release()
+        releaseSticks()
         pub?.stop()
         dockBtn.text = "Docking…"
         dockBtn.setTextColor(ACCENT)
